@@ -84,7 +84,6 @@ power, FT601 EEPROM, QSPI flash, or a DUT.
 
 ## Licensing
 
-The inherited RP2040 DirtyJTAG code retains its MIT license in
-`firmware/rp2040/LICENSE`. No project-wide open-source license has yet been
-selected for the remaining LimeJig-specific source and hardware files; see
-`LICENSE.md` before reuse.
+LimeJig is released under the MIT License; see `LICENSE`. Inherited RP2040
+DirtyJTAG material also retains its original MIT notices in
+`firmware/rp2040/LICENSE` and applicable source headers.

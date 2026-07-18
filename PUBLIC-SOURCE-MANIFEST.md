@@ -24,6 +24,9 @@ copied into this repository.
 - two fixed synthetic examples under `examples/test-data/`; and
 - public-only root documentation, checks, and GitHub workflow.
 
+The public snapshot is released under the root MIT `LICENSE`; inherited source
+notices are retained in place.
+
 ## Explicitly excluded
 
 - all private Git history and private repository documentation;
