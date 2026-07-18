@@ -1,0 +1,32 @@
+{
+  "record_schema": "limejig.result/v1",
+  "record_schema_version": 1,
+  "record_complete": true,
+  "created_at_utc": "2000-01-01T00:00:00Z",
+  "sample_data": true,
+  "synthetic": true,
+  "dut_id": "SAMPLE-GOOD-001",
+  "tool": {
+    "name": "limejig-public-example",
+    "record_writer_version": 1
+  },
+  "provenance": {
+    "policy": {
+      "policy_id": "limesdr-mini-v2-test-policy",
+      "policy_version": "example",
+      "sha256": "bc99ff82e288b2bf3ba1497fa70bcd02f608487792b4e8605be6b4b86e84b3f8"
+    },
+    "build": {
+      "build_id": "public-example"
+    },
+    "host": {
+      "hostname": "example-host"
+    }
+  },
+  "status": "pass",
+  "reading": {
+    "bus_mv": 5120.0,
+    "current_ma": 312.0,
+    "fixture_fault": false
+  }
+}

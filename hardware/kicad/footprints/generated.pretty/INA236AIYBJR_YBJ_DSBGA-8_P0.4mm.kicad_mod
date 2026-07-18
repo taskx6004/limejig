@@ -1,0 +1,247 @@
+(footprint "INA236AIYBJR_YBJ_DSBGA-8_P0.4mm"
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(layer "F.Cu")
+	(descr "Texas Instruments, DSBGA, area grid, NSMD, YBJ0008 pad definition, 0.705x1.468mm, 8 Ball, 2x4 Layout, 0.4mm Pitch, generated with kicad-footprint-generator ipc_bga_generator.py, https://www.ti.com/lit/gpn/ina234")
+	(tags "BGA 8 0.4")
+	(property "Reference" "REF**"
+		(at 0 -1.734 0)
+		(layer "F.SilkS")
+		(uuid "71b6d105-51b5-4328-a7fb-635093501d3b")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(property "Value" "INA236AIYBJR_YBJ_DSBGA-8_P0.4mm"
+		(at 0 1.734 0)
+		(layer "F.Fab")
+		(uuid "973788d0-0824-4c9a-8e13-dcca6e7d2378")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(property "Datasheet" ""
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "d0581da8-7ff9-4190-9da0-0abd682aef48")
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+		)
+	)
+	(property "Description" ""
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "40f85674-1254-4ee1-9019-20cc6a81badc")
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+		)
+	)
+	(solder_mask_margin 0.05)
+	(attr smd)
+	(duplicate_pad_numbers_are_jumpers no)
+	(fp_line
+		(start -0.56 0.96)
+		(end -0.56 -0.735)
+		(stroke
+			(width 0.12)
+			(type solid)
+		)
+		(layer "F.SilkS")
+		(uuid "caebc767-d744-4a60-8392-ef8b47a3e1ac")
+	)
+	(fp_line
+		(start -0.335 -0.96)
+		(end 0.56 -0.96)
+		(stroke
+			(width 0.12)
+			(type solid)
+		)
+		(layer "F.SilkS")
+		(uuid "a55d5a0d-cdf3-4144-9f1d-7cb3463e1cca")
+	)
+	(fp_line
+		(start 0.56 -0.96)
+		(end 0.56 0.96)
+		(stroke
+			(width 0.12)
+			(type solid)
+		)
+		(layer "F.SilkS")
+		(uuid "9bf3945c-bd5b-4b7d-b0ae-240376ef74ca")
+	)
+	(fp_line
+		(start 0.56 0.96)
+		(end -0.56 0.96)
+		(stroke
+			(width 0.12)
+			(type solid)
+		)
+		(layer "F.SilkS")
+		(uuid "37f45b97-433b-403a-9d74-abdffa0cf018")
+	)
+	(fp_poly
+		(pts
+			(xy -0.56 -0.96) (xy -1.06 -0.96) (xy -0.56 -1.46)
+		)
+		(stroke
+			(width 0.12)
+			(type solid)
+		)
+		(fill yes)
+		(layer "F.SilkS")
+		(uuid "4cd4660d-cfb3-4ab3-92c4-4930cb9a5494")
+	)
+	(fp_rect
+		(start -1 -1.249999)
+		(end 0.999999 1.25)
+		(stroke
+			(width 0.05)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.CrtYd")
+		(uuid "283f8a19-e034-4210-908a-7dc16335724c")
+	)
+	(fp_line
+		(start -0.3525 -0.55775)
+		(end -0.17625 -0.734)
+		(stroke
+			(width 0.1)
+			(type solid)
+		)
+		(layer "F.Fab")
+		(uuid "bf5996f7-f732-4427-a380-32b13a57661f")
+	)
+	(fp_line
+		(start -0.3525 0.734)
+		(end -0.3525 -0.55775)
+		(stroke
+			(width 0.1)
+			(type solid)
+		)
+		(layer "F.Fab")
+		(uuid "ec3b8c34-1b90-4d51-ad6d-0b39261f2021")
+	)
+	(fp_line
+		(start -0.17625 -0.734)
+		(end 0.3525 -0.734)
+		(stroke
+			(width 0.1)
+			(type solid)
+		)
+		(layer "F.Fab")
+		(uuid "f070eea4-78c5-43ef-9b06-99b51b4dcfa8")
+	)
+	(fp_line
+		(start 0.3525 -0.734)
+		(end 0.3525 0.734)
+		(stroke
+			(width 0.1)
+			(type solid)
+		)
+		(layer "F.Fab")
+		(uuid "39f1eed0-c2be-4b3c-a81e-1eab103f4262")
+	)
+	(fp_line
+		(start 0.3525 0.734)
+		(end -0.3525 0.734)
+		(stroke
+			(width 0.1)
+			(type solid)
+		)
+		(layer "F.Fab")
+		(uuid "27171db1-84da-41b2-b7de-371cc407c0b4")
+	)
+	(fp_text user "${REFERENCE}"
+		(at 0 0 270)
+		(layer "F.Fab")
+		(uuid "f43fd8cb-1d1a-4ff5-8f59-89bb082a6290")
+		(effects
+			(font
+				(size 0.34 0.34)
+				(thickness 0.051)
+			)
+		)
+	)
+	(pad "A1" smd circle
+		(at -0.2 -0.6)
+		(size 0.2 0.2)
+		(property pad_prop_bga)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(uuid "8151add6-74e6-46e0-b9e3-6ab5f33c7cd9")
+	)
+	(pad "A2" smd circle
+		(at 0.2 -0.6)
+		(size 0.2 0.2)
+		(property pad_prop_bga)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(uuid "a6c4f28c-7040-4814-a53b-5ac13416694e")
+	)
+	(pad "B1" smd circle
+		(at -0.2 -0.2)
+		(size 0.2 0.2)
+		(property pad_prop_bga)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(uuid "5184b22c-f71c-4ee4-a028-849aded66fde")
+	)
+	(pad "B2" smd circle
+		(at 0.2 -0.2)
+		(size 0.2 0.2)
+		(property pad_prop_bga)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(uuid "117501cb-078d-4ff9-8727-19a99ff6e0e8")
+	)
+	(pad "C1" smd circle
+		(at -0.2 0.2)
+		(size 0.2 0.2)
+		(property pad_prop_bga)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(uuid "cd1e60d5-50d5-41e7-9a14-c5544961fc46")
+	)
+	(pad "C2" smd circle
+		(at 0.2 0.2)
+		(size 0.2 0.2)
+		(property pad_prop_bga)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(uuid "22b4fe33-d9db-4e6f-a17f-2202b701606b")
+	)
+	(pad "D1" smd circle
+		(at -0.2 0.6)
+		(size 0.2 0.2)
+		(property pad_prop_bga)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(uuid "05d27d21-7885-4977-ba08-a7c5bb81dd79")
+	)
+	(pad "D2" smd circle
+		(at 0.2 0.6)
+		(size 0.2 0.2)
+		(property pad_prop_bga)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(uuid "25c991f7-3bfc-45a9-8efa-fa103fb7c7ae")
+	)
+	(embedded_fonts no)
+	(model "${KIPRJMOD}/footprints/generated.pretty/3d/INA236AIYBJR_YBJ_DSBGA-8_P0.4mm.step"
+		(offset
+			(xyz 0 0 0)
+		)
+		(scale
+			(xyz 1 1 1)
+		)
+		(rotate
+			(xyz 0 0 0)
+		)
+	)
+)

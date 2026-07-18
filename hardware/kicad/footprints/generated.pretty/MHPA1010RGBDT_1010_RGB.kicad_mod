@@ -1,0 +1,154 @@
+(footprint "MHPA1010RGBDT_1010_RGB"
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(layer "F.Cu")
+	(descr "MEIHUA MHPA1010RGBDT 1010/SMD-4P common-anode RGB LED; datasheet polarity: 1=common anode, 2=R-, 3=G-, 4=B-")
+	(tags "MEIHUA MHPA1010RGBDT RGB LED common anode 1010 SMD-4P LCSC C404280")
+	(property "Reference" "REF**"
+		(at 0 -1.25 0)
+		(layer "F.SilkS")
+		(uuid "406f388c-a433-46b0-9fb9-836a151363e7")
+		(effects
+			(font
+				(size 0.6 0.6)
+				(thickness 0.08)
+			)
+		)
+	)
+	(property "Value" "MHPA1010RGBDT"
+		(at 0 1.35 0)
+		(layer "F.Fab")
+		(uuid "2ed012df-1dbc-4b3e-8526-c4eb174c842f")
+		(effects
+			(font
+				(size 0.6 0.6)
+				(thickness 0.08)
+			)
+		)
+	)
+	(property "Datasheet" "https://storage.googleapis.com/graviton-electric-symbols/document_assets/lcsc/2409272202_MEIHUA-MHPA1010RGBDT_C404280.pdf"
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "3ed99eea-07b3-41a7-87ef-7fe7bb4a7444")
+		(effects
+			(font
+				(size 1.27 1.27)
+				(thickness 0.15)
+			)
+		)
+	)
+	(property "Description" "MEIHUA MHPA1010RGBDT 1.0 x 1.0 mm common-anode RGB LED; use datasheet pinout, not Allegro R/B-inverted symbol"
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "89bfc921-6909-49a4-a76c-21085d483033")
+		(effects
+			(font
+				(size 1.27 1.27)
+				(thickness 0.15)
+			)
+		)
+	)
+	(attr smd)
+	(duplicate_pad_numbers_are_jumpers no)
+	(fp_line
+		(start 0.75 0.25)
+		(end 0.75 0.75)
+		(stroke
+			(width 0.15)
+			(type solid)
+		)
+		(layer "F.SilkS")
+		(uuid "3f7c2847-9c3c-476d-b39c-5cef859493f5")
+	)
+	(fp_line
+		(start 0.75 0.75)
+		(end 0.25 0.75)
+		(stroke
+			(width 0.15)
+			(type solid)
+		)
+		(layer "F.SilkS")
+		(uuid "fc59c748-543f-40b5-a6e8-ab89c62c7b78")
+	)
+	(fp_rect
+		(start -0.75 -0.75)
+		(end 0.75 0.75)
+		(stroke
+			(width 0.05)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.CrtYd")
+		(uuid "12170aee-f356-437e-a7d0-469ab914851c")
+	)
+	(fp_rect
+		(start -0.5 -0.5)
+		(end 0.5 0.5)
+		(stroke
+			(width 0.08)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.Fab")
+		(uuid "f92c3f35-39bf-4fd2-9e25-85a89f66684e")
+	)
+	(fp_poly
+		(pts
+			(xy -0.14 -0.14) (xy 0.14 -0.14) (xy 0 0.16)
+		)
+		(stroke
+			(width 0.03)
+			(type solid)
+		)
+		(fill yes)
+		(layer "F.Fab")
+		(uuid "28015ad8-c07c-4c41-a0d2-b69a0091a6de")
+	)
+	(pad "1" smd roundrect
+		(at 0.385 0.385)
+		(size 0.43 0.43)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(roundrect_rratio 0.18)
+		(clearance 0.05)
+		(uuid "d1893f3c-cb2e-45c9-b642-4a08c2dd3602")
+	)
+	(pad "2" smd roundrect
+		(at 0.385 -0.385)
+		(size 0.43 0.43)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(roundrect_rratio 0.18)
+		(clearance 0.05)
+		(uuid "26a47299-f0a8-4d5c-aab7-9aa254cfdaff")
+	)
+	(pad "3" smd roundrect
+		(at -0.385 -0.385)
+		(size 0.43 0.43)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(roundrect_rratio 0.18)
+		(clearance 0.05)
+		(uuid "9994a19b-c004-46ee-9df3-ffa671c4fa1f")
+	)
+	(pad "4" smd roundrect
+		(at -0.385 0.385)
+		(size 0.43 0.43)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(roundrect_rratio 0.18)
+		(clearance 0.05)
+		(uuid "edc448c6-c03d-4358-a595-cf02fe2ac073")
+	)
+	(embedded_fonts no)
+	(model "${KIPRJMOD}/footprints/generated.pretty/3d/MHPA1010RGBDT_1010_RGB__from_FC-B1010RGBT-HG.step"
+		(offset
+			(xyz 0 0 0)
+		)
+		(scale
+			(xyz 1 1 0.705882)
+		)
+		(rotate
+			(xyz 0 0 0)
+		)
+	)
+)

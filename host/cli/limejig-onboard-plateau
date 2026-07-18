@@ -1,0 +1,1745 @@
+#!/usr/bin/env python3
+"""Run the user-defined onboard thermal-equilibrium plateau for LimeSDR Mini v2 DUTs."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+from statistics import median
+import subprocess
+import sys
+import time
+from typing import Any
+
+
+SOURCE_PYTHON_DIR = Path(__file__).resolve().parents[1] / "python"
+if SOURCE_PYTHON_DIR.is_dir():
+    sys.path.insert(0, str(SOURCE_PYTHON_DIR))
+
+from limejig_runtime.policy import acceptance_policy, policy_reference
+from limejig_runtime.records import write_summary_json
+
+
+ACCEPTANCE_POLICY = acceptance_policy()
+POLICY_REFERENCE = policy_reference()
+HARDWARE_POLICY = ACCEPTANCE_POLICY["hardware"]
+THERMAL_DEFAULTS = ACCEPTANCE_POLICY["thermal_defaults"]
+
+
+def policy_window(hardware: int, path_name: str) -> tuple[float, float]:
+    window = HARDWARE_POLICY[str(hardware)]["rf_loopback"][path_name]
+    return float(window["min"]), float(window["max"])
+
+
+PLATEAU_WINDOWS: dict[int, tuple[float, float]] = {
+    hardware: policy_window(hardware, "tx1_lnah_dbfs")
+    for hardware in (5, 7)
+}
+
+EXPECTED_TONE_MHZ = float(ACCEPTANCE_POLICY["tone"]["expected_mhz"])
+TONE_TOLERANCE_MHZ = float(ACCEPTANCE_POLICY["tone"]["tolerance_mhz"])
+HW7_TX2_POLICY = HARDWARE_POLICY["7"]["rf_loopback"]["tx2_lnaw_dbfs"]
+HW7_TX2_LNAW_ACCEPTANCE_WINDOW = policy_window(7, "tx2_lnaw_dbfs")
+HW7_TX2_LNAW_ALLOWED_OUTLIERS = int(HW7_TX2_POLICY["allowed_outliers"])
+HW7_TX2_LNAW_OUTLIER_MAX_DEVIATION_DB = float(
+    HW7_TX2_POLICY["outlier_max_deviation_db"]
+)
+
+HW7_VCTCXO_BOM_REASON = str(HARDWARE_POLICY["7"]["vctcxo"]["reason"])
+
+HW7_TX2_LNAW_ACCEPTANCE_REASON = str(HW7_TX2_POLICY["reason"])
+
+HW7_TX2_LNAW_OUTLIER_REASON = str(HW7_TX2_POLICY["outlier_reason"])
+
+
+class PlateauRun:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.failures: list[str] = []
+        self.warnings: list[str] = []
+        self.commands: list[dict[str, Any]] = []
+        self.rows: list[dict[str, Any]] = []
+        self.run_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        label = sanitize_label(args.dut_id) if args.dut_id else "unlabeled"
+        self.run_dir = (
+            Path(args.output_dir).expanduser()
+            / f"{self.run_id}-plateau-{label}"
+        ).resolve()
+        self.run_dir.mkdir(parents=True, exist_ok=False)
+        self.log_path = self.run_dir / "onboard-plateau.log"
+        self.tsv_path = self.run_dir / "onboard-plateau.tsv"
+        self.summary_path = self.run_dir / "summary.json"
+        self.serial_guess = ""
+        self.hardware: int | None = None
+        self.pico_test_info = ""
+        self.stable_count = 0
+        self.last_temp_key = ""
+        self.temp_stable_count = 0
+        self.last_temp_only_key = ""
+        self.temperature_stable = False
+        self.plateau_start_monotonic: float | None = None
+        self.thermal_report: dict[str, Any] = {}
+
+    def log(self, text: str) -> None:
+        print(text, flush=True)
+        with self.log_path.open("a", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.write("\n")
+
+    def require_tools(self, names: list[str]) -> None:
+        for name in names:
+            if shutil.which(name) is None:
+                self.failures.append(f"missing command: {name}")
+
+    def run(
+        self,
+        name: str,
+        argv: list[str],
+        timeout: int,
+        *,
+        required: bool = True,
+        expect: str | None = None,
+        allow_fail: bool = False,
+    ) -> subprocess.CompletedProcess[str] | None:
+        quoted = " ".join(shlex.quote(item) for item in argv)
+        self.log(f"$ {quoted}")
+        timed_out = False
+        try:
+            completed = subprocess.run(
+                argv,
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            stdout = exc.stdout if isinstance(exc.stdout, str) else ""
+            stderr = exc.stderr if isinstance(exc.stderr, str) else ""
+            completed = subprocess.CompletedProcess(argv, 124, stdout, stderr)
+
+        stdout = completed.stdout or ""
+        stderr = completed.stderr or ""
+        if stdout.strip():
+            self.log(stdout.rstrip())
+        if stderr.strip():
+            self.log(stderr.rstrip())
+        self.log(f"{name}: exit {completed.returncode}{' timeout' if timed_out else ''}")
+
+        ok = completed.returncode == 0 and not timed_out
+        if expect is not None and expect not in stdout and expect not in stderr:
+            ok = False
+            self.failures.append(f"{name}: expected {expect!r}")
+        if required and not ok and not allow_fail:
+            self.failures.append(f"{name}: command failed")
+
+        self.commands.append(
+            {
+                "name": name,
+                "argv": argv,
+                "exit_code": completed.returncode,
+                "timeout": timed_out,
+                "required": required,
+                "ok": ok or allow_fail,
+            }
+        )
+        return completed
+
+    def run_all(self) -> int:
+        self.require_tools(["limejig", "limeDevice", "limeConfig", "LimeQuickTest"])
+        self.write_tsv_header()
+        if self.failures:
+            self.write_summary({})
+            return 2
+
+        self.log(f"run_id={self.run_id}")
+        self.log(f"dut_id={self.args.dut_id or ''}")
+        self.log(
+            "policy_id={policy_id} policy_version={policy_version} policy_sha256={sha256}".format(
+                **POLICY_REFERENCE
+            )
+        )
+        self.log("scope=user-defined onboard thermal-equilibrium plateau; this is not a Lime standard quick test")
+        self.log(
+            "policy=RF acceptance uses rows below the temperature threshold; hot rows are soak context, but DUT/USB loss fails plateau completion"
+        )
+
+        info = self.run("pico test-info", ["limejig", "test-info"], 10, expect="LIMEJ1 1.0")
+        if info is not None:
+            self.pico_test_info = (info.stdout or "").strip()
+        self.run("pico safe", ["limejig", "safe"], 10, expect="guarded_reset")
+        self.run("pico status", ["limejig", "status"], 10, expect="guarded_reset")
+        self.run("DUT 5V armed", ["limejig", "power-status"], 10, expect="power=on")
+
+        identity = self.run("ng identity", ["limeDevice", "--full"], 20, expect="LimeSDR")
+        if identity is not None:
+            text = (identity.stdout or "") + "\n" + (identity.stderr or "")
+            self.serial_guess = guess_serial(text)
+            self.hardware = parse_hardware(text)
+            if self.hardware is not None:
+                self.log(f"hardware={self.hardware}")
+
+        self.run("ng initialize", ["limeConfig", "--initialize", "--log=info"], 45)
+        if self.failures:
+            self.run("post-test pico safe", ["limejig", "safe"], 10, expect="guarded_reset")
+            gate = evaluate_plateau_rows(
+                self.rows,
+                hw=self.hardware,
+                stable_needed=self.args.stable_needed,
+                max_acceptance_temp_c=self.args.max_acceptance_temp_c,
+            )
+            self.write_summary(gate)
+            return 1
+
+        self.plateau_start_monotonic = time.monotonic()
+        for idx in range(1, self.args.max_iters + 1):
+            completed = self.run(
+                f"limequicktest plateau row {idx}",
+                ["LimeQuickTest", "--no-gui"],
+                self.args.quicktest_timeout,
+                required=False,
+                allow_fail=True,
+            )
+            text = ""
+            quicktest_rc = 127
+            if completed is not None:
+                text = (completed.stdout or "") + "\n" + (completed.stderr or "")
+                quicktest_rc = completed.returncode
+            (self.run_dir / f"limequicktest-{idx:02d}.log").write_text(text, encoding="utf-8")
+
+            if self.hardware is None:
+                self.hardware = parse_hardware(text)
+                if self.hardware is not None:
+                    self.log(f"hardware={self.hardware}")
+
+            row = plateau_row_from_quicktest(
+                idx,
+                text,
+                quicktest_rc,
+                hardware=self.hardware,
+            )
+            row["elapsed_s"] = round(time.monotonic() - self.plateau_start_monotonic, 3)
+            self.rows.append(row)
+            self.append_tsv_row(row)
+
+            self.log(
+                "vctcxo_row[{idx}] legacy={legacy} classification={classification} min={minimum} max={maximum}{reason}".format(
+                    idx=idx,
+                    legacy=row.get("vctcxo_legacy_status", "missing"),
+                    classification=row.get("vctcxo_status", "missing"),
+                    minimum=row.get("vctcxo_min_count", "missing"),
+                    maximum=row.get("vctcxo_max_count", "missing"),
+                    reason=(
+                        " reason=" + str(row.get("vctcxo_reason"))
+                        if row.get("vctcxo_reason")
+                        else ""
+                    ),
+                )
+            )
+
+            rf_window_ok = row_rf_acceptance_candidate(row, hw=self.hardware)
+            under_temp_threshold = row_under_temperature_threshold(
+                row,
+                max_acceptance_temp_c=self.args.max_acceptance_temp_c,
+            )
+            continuity_ok = row_soak_continuity_candidate(row)
+            accepted = rf_window_ok and under_temp_threshold
+            row["rf_window_candidate"] = rf_window_ok
+            row["rf_acceptance_candidate"] = accepted
+            row["rf_under_temp_candidate"] = accepted
+            row["temp_threshold_pass"] = under_temp_threshold
+            row["soak_continuity_candidate"] = continuity_ok
+            row["acceptance_candidate"] = accepted
+            self.log(
+                "plateau_row[{idx}] temp={temp} tx2={tx2} tx1={tx1} result={result} rf_policy={rf_policy} legacy_rf={legacy_rf} rf_window={rf_window} under_temp={under_temp} continuity={continuity} accepted={accepted}".format(
+                    idx=idx,
+                    temp=format_optional(row.get("temp_c")),
+                    tx2=format_optional(row.get("tx2_lnaw_dbfs")),
+                    tx1=format_optional(row.get("tx1_lnah_dbfs")),
+                    result=row.get("result", "FAIL"),
+                    rf_policy=row.get("rf_policy_status", "missing"),
+                    legacy_rf=row.get("rf_loopback_legacy_status", "missing"),
+                    rf_window="pass" if rf_window_ok else "fail",
+                    under_temp="yes" if under_temp_threshold else "context",
+                    continuity="pass" if continuity_ok else "fail",
+                    accepted="yes" if accepted else "no",
+                )
+            )
+            self.log(
+                "plateau_progress="
+                + json.dumps(
+                    {
+                        "run_id": self.run_id,
+                        "idx": row.get("idx"),
+                        "elapsed_s": row.get("elapsed_s"),
+                        "temp_c": row.get("temp_c"),
+                        "tx2_lnaw_dbfs": row.get("tx2_lnaw_dbfs"),
+                        "tx1_lnah_dbfs": row.get("tx1_lnah_dbfs"),
+                        "rf_policy_status": row.get("rf_policy_status"),
+                        "tx2_lnaw_status": row.get("tx2_lnaw_status"),
+                        "tx1_lnah_status": row.get("tx1_lnah_status"),
+                        "tx2_lnaw_edge_exception": row.get("tx2_lnaw_edge_exception", False),
+                        "accepted": accepted,
+                        "under_temperature": under_temp_threshold,
+                        "continuity": continuity_ok,
+                        "hardware": self.hardware,
+                        "max_acceptance_temp_c": self.args.max_acceptance_temp_c,
+                        "tx2_lnaw_acceptance_window_dbfs": tx2_window_object(self.hardware),
+                        "tx1_lnah_acceptance_window_dbfs": window_object(self.hardware),
+                        "policy_id": POLICY_REFERENCE["policy_id"],
+                        "policy_version": POLICY_REFERENCE["policy_version"],
+                        "policy_sha256": POLICY_REFERENCE["sha256"],
+                    },
+                    separators=(",", ":"),
+                )
+            )
+
+            self.update_stability(row, accepted)
+            if self.temperature_stable:
+                self.log(
+                    "temperature_stable elapsed={elapsed}s slope={slope}C/min span={span}C hold={hold}s".format(
+                        elapsed=format_optional(self.thermal_report.get("elapsed_s")),
+                        slope=format_optional(self.thermal_report.get("window_slope_c_per_min")),
+                        span=format_optional(self.thermal_report.get("window_span_c")),
+                        hold=format_optional(self.thermal_report.get("high_watermark_hold_s")),
+                    )
+                )
+                break
+            elapsed = row.get("elapsed_s")
+            if isinstance(elapsed, int | float) and float(elapsed) >= self.args.max_soak_seconds:
+                self.log(f"thermal_observation_timeout={float(elapsed):.1f}s")
+                break
+            if idx < self.args.max_iters:
+                time.sleep(self.args.sleep_seconds)
+
+        self.run("post-test pico safe", ["limejig", "safe"], 10, expect="guarded_reset")
+        gate = evaluate_plateau_rows(
+            self.rows,
+            hw=self.hardware,
+            stable_needed=self.args.stable_needed,
+            max_acceptance_temp_c=self.args.max_acceptance_temp_c,
+        )
+        evidence = gate.get("evidence") or {}
+        tx2_outlier_tolerance_used = bool(
+            evidence.get("tx2_lnaw_outlier_tolerance_used")
+        )
+        if gate.get("status") != "pass":
+            gate = self.plateau_gate_failure(
+                str(gate.get("state") or "plateau_rf_under_temp_fail"),
+                str(gate.get("reason") or "RF plateau did not pass below the temperature threshold."),
+                gate,
+                next_actions=["inspect_rf_path", "repeat_plateau_before_board_heats"],
+            )
+        elif evidence.get("soak_continuity_status") == "fail":
+            gate = self.plateau_gate_failure(
+                "plateau_soak_continuity_lost",
+                "DUT did not stay responsive through the plateau soak.",
+                gate,
+                next_actions=["inspect_usb_power_and_ft601_stability", "repeat_plateau"],
+            )
+        elif not self.temperature_stable:
+            if (
+                tx2_outlier_tolerance_used
+                and HW7_TX2_LNAW_OUTLIER_REASON not in self.warnings
+            ):
+                self.warnings.append(HW7_TX2_LNAW_OUTLIER_REASON)
+            self.warnings.append(
+                "thermal observation did not settle within this timed run; treating as ambient/soak diagnostic because RF-under-temp and DUT continuity passed"
+            )
+            gate = self.plateau_gate_pass(
+                gate,
+                state=(
+                    "plateau_tx2_lnaw_single_outlier_thermal_unsettled"
+                    if tx2_outlier_tolerance_used
+                    else "plateau_rf_usb_pass_thermal_unsettled"
+                ),
+                reason=(
+                    (
+                        HW7_TX2_LNAW_OUTLIER_REASON + " "
+                        if tx2_outlier_tolerance_used
+                        else "RF passed below the temperature threshold. "
+                    )
+                    + "The DUT stayed responsive; temperature did not settle within this timed observation window."
+                ),
+            )
+        elif tx2_outlier_tolerance_used:
+            if HW7_TX2_LNAW_OUTLIER_REASON not in self.warnings:
+                self.warnings.append(HW7_TX2_LNAW_OUTLIER_REASON)
+            gate = self.plateau_gate_pass(
+                gate,
+                state="plateau_tx2_lnaw_single_outlier_not_dut_failure",
+                reason=HW7_TX2_LNAW_OUTLIER_REASON,
+            )
+        else:
+            gate = self.plateau_gate_pass(gate)
+        if gate.get("status") != "pass":
+            self.failures.append(str(gate.get("reason") or "plateau gate failed"))
+
+        self.write_summary(gate)
+        self.print_tail(gate)
+        return 0 if not self.failures else 1
+
+    def update_stability(self, row: dict[str, Any], accepted: bool) -> None:
+        if accepted:
+            self.stable_count += 1
+        else:
+            self.stable_count = 0
+
+        temp = row.get("temp_c")
+        self.last_temp_key = f"{float(temp):.1f}" if isinstance(temp, int | float) else ""
+        self.thermal_report = evaluate_thermal_observer(
+            self.rows,
+            min_soak_seconds=self.args.min_soak_seconds,
+            thermal_window_seconds=self.args.thermal_window_seconds,
+            thermal_window_min_samples=self.args.thermal_window_min_samples,
+            thermal_slope_limit_c_per_min=self.args.thermal_slope_limit_c_per_min,
+            thermal_window_span_limit_c=self.args.thermal_window_span_limit_c,
+            high_watermark_epsilon_c=self.args.high_watermark_epsilon_c,
+            high_watermark_hold_seconds=self.args.high_watermark_hold_seconds,
+        )
+        self.temperature_stable = bool(self.thermal_report.get("stable"))
+        self.temp_stable_count = int(self.thermal_report.get("window_samples") or 0)
+        self.last_temp_only_key = str(self.thermal_report.get("state") or "")
+
+    def latest_temperature_c(self) -> float | None:
+        for row in reversed(self.rows):
+            temp = row.get("temp_c")
+            if isinstance(temp, int | float):
+                return float(temp)
+        return None
+
+    def gate_evidence(self, prior_gate: dict[str, Any]) -> dict[str, Any]:
+        evidence = dict(prior_gate.get("evidence") or {})
+        rf_status = str(evidence.get("rf_plateau_status") or "")
+        if rf_status not in {"pass", "warn", "fail"}:
+            rf_status = (
+                "pass"
+                if int(evidence.get("best_stable_under_temp_rf_rows") or 0) >= self.args.stable_needed
+                else "fail"
+            )
+        thermal = self.thermal_report or evaluate_thermal_observer(
+            self.rows,
+            min_soak_seconds=self.args.min_soak_seconds,
+            thermal_window_seconds=self.args.thermal_window_seconds,
+            thermal_window_min_samples=self.args.thermal_window_min_samples,
+            thermal_slope_limit_c_per_min=self.args.thermal_slope_limit_c_per_min,
+            thermal_window_span_limit_c=self.args.thermal_window_span_limit_c,
+            high_watermark_epsilon_c=self.args.high_watermark_epsilon_c,
+            high_watermark_hold_seconds=self.args.high_watermark_hold_seconds,
+        )
+        thermal_status = "pass" if thermal.get("stable") else "warn"
+        continuity_status = str(evidence.get("soak_continuity_status") or "missing")
+        latest_temp = self.latest_temperature_c()
+        evidence.update(
+            {
+                "thermal_equilibrium_required": False,
+                "thermal_equilibrium_diagnostic": True,
+                "thermal_stability_status": thermal_status,
+                "thermal_stability_state": thermal.get("state"),
+                "thermal_stability_reason": thermal.get("reason"),
+                "thermal_report": thermal,
+                "thermal_elapsed_s": thermal.get("elapsed_s"),
+                "thermal_window_s": thermal.get("window_seconds"),
+                "thermal_window_samples": thermal.get("window_samples"),
+                "thermal_window_span_c": thermal.get("window_span_c"),
+                "thermal_slope_c_per_min": thermal.get("window_slope_c_per_min"),
+                "thermal_high_temp_c": thermal.get("high_temp_c"),
+                "thermal_high_watermark_hold_s": thermal.get("high_watermark_hold_s"),
+                "thermal_min_soak_s": self.args.min_soak_seconds,
+                "thermal_max_soak_s": self.args.max_soak_seconds,
+                "thermal_slope_limit_c_per_min": self.args.thermal_slope_limit_c_per_min,
+                "thermal_window_span_limit_c": self.args.thermal_window_span_limit_c,
+                "thermal_high_watermark_hold_needed_s": self.args.high_watermark_hold_seconds,
+                "rf_plateau_status": rf_status,
+                "temperature_threshold_status": rf_status,
+                "soak_continuity_status": continuity_status,
+                "temperature_stable": bool(thermal.get("stable")),
+                "temp_stable_count": self.temp_stable_count,
+                "temp_stable_needed": self.args.thermal_window_min_samples,
+                "min_temp_stable_iters": self.args.min_soak_seconds,
+                "rf_under_temp_stable_count_at_stop": self.stable_count,
+                "stable_needed": self.args.stable_needed,
+                "final_temp_c": latest_temp,
+                "max_acceptance_temp_c": self.args.max_acceptance_temp_c,
+            }
+        )
+        return evidence
+
+    def plateau_gate_failure(
+        self,
+        state: str,
+        reason: str,
+        prior_gate: dict[str, Any],
+        *,
+        next_actions: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "name": "plateau",
+            "status": "fail",
+            "state": state,
+            "reason": reason,
+            "evidence": self.gate_evidence(prior_gate),
+            "missing": [],
+            "blocked_actions": ["shipping_pass"],
+            "next_actions": next_actions or ["continue_plateau_until_temperature_stable", "inspect_rf_path"],
+        }
+
+    def plateau_gate_pass(
+        self,
+        prior_gate: dict[str, Any],
+        *,
+        state: str = "plateau_pass",
+        reason: str = "RF passed below the temperature threshold and the DUT stayed responsive through thermal plateau completion.",
+    ) -> dict[str, Any]:
+        return {
+            "name": "plateau",
+            "status": "pass",
+            "state": state,
+            "reason": reason,
+            "evidence": self.gate_evidence(prior_gate),
+            "missing": [],
+            "blocked_actions": [],
+            "next_actions": ["review_shipping_records"],
+        }
+
+    def write_tsv_header(self) -> None:
+        with self.tsv_path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle, delimiter="\t")
+            writer.writerow(
+                [
+                    "idx",
+                    "timestamp_utc",
+                    "elapsed_s",
+                    "temp_c",
+                    "loop_rc",
+                    "legacy_loop_rc",
+                    "tx2_lnaw_dbfs",
+                    "tx1_lnah_dbfs",
+                    "tx2_lnaw_status",
+                    "tx1_lnah_status",
+                    "rf_policy_status",
+                    "result",
+                ]
+            )
+
+    def append_tsv_row(self, row: dict[str, Any]) -> None:
+        with self.tsv_path.open("a", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle, delimiter="\t")
+            writer.writerow(
+                [
+                    row.get("idx", ""),
+                    row.get("timestamp_utc", ""),
+                    tsv_value(row.get("elapsed_s")),
+                    tsv_value(row.get("temp_c")),
+                    row.get("loop_rc", ""),
+                    row.get("legacy_loop_rc", ""),
+                    tsv_value(row.get("tx2_lnaw_dbfs")),
+                    tsv_value(row.get("tx1_lnah_dbfs")),
+                    row.get("tx2_lnaw_status", ""),
+                    row.get("tx1_lnah_status", ""),
+                    row.get("rf_policy_status", ""),
+                    row.get("result", "FAIL"),
+                ]
+            )
+
+    def write_summary(self, gate: dict[str, Any]) -> None:
+        plateau_status = str(gate.get("status") or "fail")
+        vctcxo = summarize_vctcxo_rows(self.rows, hardware=self.hardware)
+        evidence = gate.get("evidence") or {}
+        plateau = {
+            "status": plateau_status,
+            "state": gate.get("state") or "plateau_not_run",
+            "reason": gate.get("reason") or "",
+            "path": str(self.tsv_path),
+            "rows": self.rows,
+            "gate": gate,
+        }
+        summary = {
+            "run_id": self.run_id,
+            "dut_id": self.args.dut_id or "",
+            "serial_guess": self.serial_guess,
+            "pico_test_info": self.pico_test_info,
+            "status": "fail" if self.failures or plateau_status != "pass" else "pass",
+            "failures": self.failures,
+            "warnings": self.warnings,
+            "run_dir": str(self.run_dir),
+            "log_path": str(self.log_path),
+            "summary_path": str(self.summary_path),
+            "plateau_source": "user-defined thermal-equilibrium plateau using repeated LimeQuickTest RF loopback sections with time/window stability diagnostics",
+            "plateau_tsv": str(self.tsv_path),
+            "plateau_status": plateau_status,
+            "plateau_rows": self.rows,
+            "plateau_gate": gate,
+            "plateau": plateau,
+            "rf_plateau_status": evidence.get("rf_plateau_status", "fail"),
+            "thermal_stability_status": evidence.get("thermal_stability_status", "fail"),
+            "temperature_threshold_status": evidence.get("temperature_threshold_status", "missing"),
+            "soak_continuity_status": evidence.get("soak_continuity_status", "missing"),
+            "tx2_lnaw_status": evidence.get("tx2_lnaw_status", "missing"),
+            "tx2_lnaw_edge_exception": bool(evidence.get("tx2_lnaw_edge_exception")),
+            "tx2_lnaw_confirmed_range_rows": evidence.get("tx2_lnaw_confirmed_range_rows", 0),
+            "tx2_lnaw_outlier_tolerance_used": bool(
+                evidence.get("tx2_lnaw_outlier_tolerance_used")
+            ),
+            "tx2_lnaw_tolerated_outlier_rows": evidence.get(
+                "tx2_lnaw_tolerated_outlier_rows", []
+            ),
+            "tx2_lnaw_outlier_max_deviation_db": (
+                HW7_TX2_LNAW_OUTLIER_MAX_DEVIATION_DB
+                if self.hardware == 7
+                else None
+            ),
+            "tx2_lnaw_reason": evidence.get("tx2_lnaw_reason", ""),
+            "tx2_lnaw_acceptance_window_dbfs": tx2_window_object(self.hardware),
+            "tx1_lnah_acceptance_window_dbfs": window_object(self.hardware),
+            "tx2_lnaw_edge_window_dbfs": {},
+            "tx2_lnaw_edge_max_span_db": None,
+            "vctcxo_status": vctcxo["status"],
+            "vctcxo_legacy_status": vctcxo["legacy_status"],
+            "vctcxo_bom_exception": vctcxo["bom_exception"],
+            "vctcxo_reason": vctcxo["reason"],
+            "vctcxo": vctcxo,
+            "final_temp_c": evidence.get("final_temp_c"),
+            "hardware": self.hardware,
+            "window_dbfs": window_object(self.hardware),
+            "max_acceptance_temp_c": self.args.max_acceptance_temp_c,
+            "stable_needed": self.args.stable_needed,
+            "stable_count": self.stable_count,
+            "last_temp_key": self.last_temp_key,
+            "temp_stable_count": self.temp_stable_count,
+            "last_temp_only_key": self.last_temp_only_key,
+            "temperature_stable": self.temperature_stable,
+            "thermal_report": evidence.get("thermal_report", self.thermal_report),
+            "parameters": {
+                "max_iters": self.args.max_iters,
+                "stable_needed": self.args.stable_needed,
+                "min_temp_stable_iters": self.args.min_soak_seconds,
+                "temp_stable_needed": self.args.thermal_window_min_samples,
+                "min_soak_seconds": self.args.min_soak_seconds,
+                "max_soak_seconds": self.args.max_soak_seconds,
+                "thermal_window_seconds": self.args.thermal_window_seconds,
+                "thermal_window_min_samples": self.args.thermal_window_min_samples,
+                "thermal_slope_limit_c_per_min": self.args.thermal_slope_limit_c_per_min,
+                "thermal_window_span_limit_c": self.args.thermal_window_span_limit_c,
+                "high_watermark_epsilon_c": self.args.high_watermark_epsilon_c,
+                "high_watermark_hold_seconds": self.args.high_watermark_hold_seconds,
+                "max_acceptance_temp_c": self.args.max_acceptance_temp_c,
+                "sleep_seconds": self.args.sleep_seconds,
+            },
+            "commands": self.commands,
+        }
+        write_summary_json(
+            self.summary_path,
+            summary,
+            tool_name="limejig-onboard-plateau",
+        )
+        self.log(f"summary={self.summary_path}")
+
+    def print_tail(self, gate: dict[str, Any]) -> None:
+        temps = [float(row["temp_c"]) for row in self.rows if isinstance(row.get("temp_c"), int | float)]
+        temp_text = f"{min(temps):.1f}..{max(temps):.1f} C" if temps else "missing"
+        self.log(f"plateau_status={gate.get('status', 'fail')}")
+        self.log(f"plateau_state={gate.get('state', 'plateau_fail')}")
+        self.log(f"plateau_reason={gate.get('reason', '')}")
+        evidence = gate.get("evidence") or {}
+        self.log(
+            "gate_status rf_under_temp={rf} thermal={thermal} continuity={continuity}".format(
+                rf=evidence.get("rf_plateau_status", "fail"),
+                thermal=evidence.get("thermal_stability_status", "fail"),
+                continuity=evidence.get("soak_continuity_status", "missing"),
+            )
+        )
+        self.log(
+            "tx2_lnaw_status={status} tx2_lnaw_outlier_tolerance_used={outlier} tx2_window={window} outlier_max_deviation_db={deviation}".format(
+                status=evidence.get("tx2_lnaw_status", "missing"),
+                outlier=1 if evidence.get("tx2_lnaw_outlier_tolerance_used") else 0,
+                window=tx2_window_text(self.hardware),
+                deviation=(
+                    f"{HW7_TX2_LNAW_OUTLIER_MAX_DEVIATION_DB:g}"
+                    if self.hardware == 7
+                    else "none"
+                ),
+            )
+        )
+        if evidence.get("tx2_lnaw_reason"):
+            self.log(f"tx2_lnaw_reason={evidence['tx2_lnaw_reason']}")
+        self.log(
+            "rows={rows} rf_under_temp_run={stable} thermal_samples={samples} temp={temp} thermal_state={state}".format(
+                rows=len(self.rows),
+                stable=self.stable_count,
+                samples=self.temp_stable_count,
+                temp=temp_text,
+                state=(self.thermal_report or {}).get("state", "missing"),
+            )
+        )
+        vctcxo = summarize_vctcxo_rows(self.rows, hardware=self.hardware)
+        self.log(
+            "vctcxo_status={status} vctcxo_legacy_status={legacy} vctcxo_bom_exception={exception}".format(
+                status=vctcxo["status"],
+                legacy=vctcxo["legacy_status"],
+                exception=1 if vctcxo["bom_exception"] else 0,
+            )
+        )
+        if vctcxo["reason"]:
+            self.log(f"vctcxo_reason={vctcxo['reason']}")
+        for row in self.rows[-5:]:
+            self.log(
+                "tail {idx}\t{stamp}\t{temp}\t{loop_rc}\t{tx2}\t{tx1}\t{result}".format(
+                    idx=row.get("idx", ""),
+                    stamp=row.get("timestamp_utc", ""),
+                    temp=tsv_value(row.get("temp_c")),
+                    loop_rc=row.get("loop_rc", ""),
+                    tx2=tsv_value(row.get("tx2_lnaw_dbfs")),
+                    tx1=tsv_value(row.get("tx1_lnah_dbfs")),
+                    result=row.get("result", ""),
+                )
+            )
+
+
+def plateau_row_from_quicktest(
+    idx: int,
+    text: str,
+    quicktest_rc: int,
+    *,
+    hardware: int | None = None,
+) -> dict[str, Any]:
+    entries = parse_quicktest_rf_loopback(text)
+    temp_c = parse_temperature_c(text)
+    legacy_status = rf_loopback_status(entries)
+    policy = classify_rf_loopback(entries, hardware=hardware)
+    status = str(policy["status"])
+    vctcxo = parse_vctcxo_result(text, hardware=hardware)
+    tx2 = path_dbfs(entries, "TX_2", "LNA_W")
+    tx1 = path_dbfs(entries, "TX_1", "LNA_H")
+    if temp_c is None or status != "pass":
+        result = "FAIL"
+    else:
+        result = "PASS"
+    return {
+        "idx": idx,
+        "timestamp_utc": dt.datetime.now(dt.UTC).strftime("%H:%M:%S"),
+        "temp_c": temp_c,
+        "loop_rc": 0 if status == "pass" else 1,
+        "legacy_loop_rc": 0 if legacy_status == "pass" else 1,
+        "quicktest_rc": quicktest_rc,
+        "command_timeout": quicktest_rc == 124,
+        "tx2_lnaw_dbfs": tx2,
+        "tx1_lnah_dbfs": tx1,
+        "result": result,
+        "rf_loopback_status": status,
+        "rf_policy_status": status,
+        "rf_loopback_legacy_status": legacy_status,
+        "tx2_lnaw_status": policy["tx2_lnaw_status"],
+        "tx1_lnah_status": policy["tx1_lnah_status"],
+        "tx2_lnaw_edge_exception": policy["tx2_lnaw_edge_exception"],
+        "tx2_lnaw_confirmed_range": policy["tx2_lnaw_confirmed_range"],
+        "tx2_lnaw_reason": policy["reason"],
+        "rf_loopback": entries,
+        **vctcxo,
+    }
+
+
+def parse_vctcxo_result(text: str, *, hardware: int | None) -> dict[str, Any]:
+    match = re.search(
+        r"VCTCXO\s+test.*?Results\s*:\s*"
+        r"(?P<minimum>\d+)\s*\(min\)\s*;\s*"
+        r"(?P<maximum>\d+)\s*\(max\)\s*-\s*"
+        r"(?P<status>PASSED|FAILED)",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if not match:
+        return {
+            "vctcxo_status": "missing",
+            "vctcxo_legacy_status": "missing",
+            "vctcxo_bom_exception": False,
+            "vctcxo_min_count": None,
+            "vctcxo_max_count": None,
+            "vctcxo_reason": "",
+        }
+
+    legacy_status = "pass" if match.group("status").upper() == "PASSED" else "fail"
+    hardware_item = HARDWARE_POLICY.get(str(hardware)) if hardware is not None else None
+    vctcxo_policy = (
+        hardware_item.get("vctcxo", {}) if isinstance(hardware_item, dict) else {}
+    )
+    bom_exception = (
+        legacy_status == "fail"
+        and vctcxo_policy.get("legacy_failure_classification") == "bom_exception"
+    )
+    return {
+        "vctcxo_status": "bom_exception" if bom_exception else legacy_status,
+        "vctcxo_legacy_status": legacy_status,
+        "vctcxo_bom_exception": bom_exception,
+        "vctcxo_min_count": int(match.group("minimum")),
+        "vctcxo_max_count": int(match.group("maximum")),
+        "vctcxo_reason": str(vctcxo_policy.get("reason") or "") if bom_exception else "",
+    }
+
+
+def summarize_vctcxo_rows(
+    rows: list[dict[str, Any]],
+    *,
+    hardware: int | None,
+) -> dict[str, Any]:
+    statuses = [str(row.get("vctcxo_status") or "missing") for row in rows]
+    legacy_statuses = [str(row.get("vctcxo_legacy_status") or "missing") for row in rows]
+    if "bom_exception" in statuses:
+        status = "bom_exception"
+    elif "fail" in statuses:
+        status = "fail"
+    elif "pass" in statuses:
+        status = "pass"
+    else:
+        status = "missing"
+
+    if "fail" in legacy_statuses:
+        legacy_status = "fail"
+    elif "pass" in legacy_statuses:
+        legacy_status = "pass"
+    else:
+        legacy_status = "missing"
+    bom_exception = status == "bom_exception"
+    return {
+        "hardware": hardware,
+        "status": status,
+        "legacy_status": legacy_status,
+        "bom_exception": bom_exception,
+        "reason": HW7_VCTCXO_BOM_REASON if bom_exception else "",
+        "sample_count": sum(value != "missing" for value in statuses),
+    }
+
+
+def parse_quicktest_rf_loopback(text: str) -> list[dict[str, Any]]:
+    path_re = re.compile(r"Run Tests\s*\((?P<path>[^)]+)\)", flags=re.IGNORECASE)
+    ch_result_re = re.compile(
+        r"CH(?P<channel>\d+).*?"
+        r"SXR=\s*(?P<rx_mhz>[-+]?[0-9]*\.?[0-9]+)\s*MHz,\s*"
+        r"SXT=\s*(?P<tx_mhz>[-+]?[0-9]*\.?[0-9]+)\s*MHz.*?"
+        r"Result:\(\s*(?P<dbfs>[-+]?[0-9]*\.?[0-9]+)\s*dBFS,\s*"
+        r"(?P<freq_mhz>[-+]?[0-9]*\.?[0-9]+)\s*MHz\s*\)\s*-\s*"
+        r"(?P<result>PASSED|FAILED)",
+        flags=re.IGNORECASE,
+    )
+    compact_result_re = re.compile(
+        r"(?P<path>TX_\d+\s*->\s*LNA_[A-Za-z0-9_]+):\s*"
+        r"(?P<dbfs>[-+]?[0-9]*\.?[0-9]+)\s*dBFS\s+at\s+"
+        r"(?P<freq_mhz>[-+]?[0-9]*\.?[0-9]+)\s*MHz,\s*"
+        r"(?P<result>PASSED|FAILED)",
+        flags=re.IGNORECASE,
+    )
+
+    entries: list[dict[str, Any]] = []
+    current_path = ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        path_match = path_re.search(line)
+        if path_match:
+            current_path = " ".join(path_match.group("path").split())
+            continue
+
+        compact_match = compact_result_re.search(line)
+        if compact_match:
+            result = compact_match.group("result").upper()
+            entries.append(
+                {
+                    "path": " ".join(compact_match.group("path").split()),
+                    "channel": "",
+                    "rx_mhz": "",
+                    "tx_mhz": "",
+                    "dbfs": float(compact_match.group("dbfs")),
+                    "freq_mhz": float(compact_match.group("freq_mhz")),
+                    "result": result,
+                    "passed": result == "PASSED",
+                }
+            )
+            continue
+
+        ch_match = ch_result_re.search(line)
+        if ch_match:
+            result = ch_match.group("result").upper()
+            entries.append(
+                {
+                    "path": current_path,
+                    "channel": int(ch_match.group("channel")),
+                    "rx_mhz": float(ch_match.group("rx_mhz")),
+                    "tx_mhz": float(ch_match.group("tx_mhz")),
+                    "dbfs": float(ch_match.group("dbfs")),
+                    "freq_mhz": float(ch_match.group("freq_mhz")),
+                    "result": result,
+                    "passed": result == "PASSED",
+                }
+            )
+    return entries
+
+
+def parse_temperature_c(text: str) -> float | None:
+    for pattern in (
+        r"Chip temperature:\s*([-+]?[0-9]*\.?[0-9]+)\s*C",
+        r"temperature_c\s*[=:]\s*([-+]?[0-9]*\.?[0-9]+)",
+        r"temp(?:erature)?\s*[=:]\s*([-+]?[0-9]*\.?[0-9]+)\s*C",
+    ):
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if match:
+            return float(match.group(1))
+    return None
+
+
+def rf_loopback_status(entries: list[dict[str, Any]]) -> str:
+    if not entries:
+        return "missing"
+    return "pass" if all(entry.get("passed") is True for entry in entries) else "fail"
+
+
+def path_dbfs(entries: list[dict[str, Any]], tx: str, lna: str) -> float | None:
+    entry = path_entry(entries, tx, lna)
+    if entry is not None:
+        value = entry.get("dbfs")
+        if isinstance(value, int | float):
+            return float(value)
+    return None
+
+
+def path_entry(
+    entries: list[dict[str, Any]],
+    tx: str,
+    lna: str,
+) -> dict[str, Any] | None:
+    for entry in entries:
+        path = str(entry.get("path") or "").upper().replace(" ", "")
+        if tx.upper() in path and lna.upper() in path:
+            return entry
+    return None
+
+
+def entry_has_expected_tone(entry: dict[str, Any] | None) -> bool:
+    if entry is None:
+        return False
+    frequency = entry.get("freq_mhz")
+    return (
+        isinstance(frequency, int | float)
+        and abs(float(frequency) - EXPECTED_TONE_MHZ) <= TONE_TOLERANCE_MHZ
+    )
+
+
+def entry_in_window(
+    entry: dict[str, Any] | None,
+    window: tuple[float, float],
+) -> bool:
+    if entry is None or not entry_has_expected_tone(entry):
+        return False
+    amplitude = entry.get("dbfs")
+    if not isinstance(amplitude, int | float):
+        return False
+    lower, upper = window
+    return lower <= float(amplitude) <= upper
+
+
+def classify_rf_loopback(
+    entries: list[dict[str, Any]],
+    *,
+    hardware: int | None,
+) -> dict[str, Any]:
+    tx2 = path_entry(entries, "TX_2", "LNA_W")
+    tx1 = path_entry(entries, "TX_1", "LNA_H")
+    if hardware not in PLATEAU_WINDOWS or tx2 is None or tx1 is None:
+        return {
+            "status": "missing" if tx2 is None or tx1 is None else "fail",
+            "tx2_lnaw_status": "missing" if tx2 is None else "fail",
+            "tx1_lnah_status": "missing" if tx1 is None else "fail",
+            "tx2_lnaw_edge_exception": False,
+            "tx2_lnaw_confirmed_range": False,
+            "reason": "",
+        }
+
+    official_window = PLATEAU_WINDOWS[int(hardware)]
+    tx1_pass = entry_in_window(tx1, official_window)
+    tx2_window = (
+        HW7_TX2_LNAW_ACCEPTANCE_WINDOW
+        if hardware == 7
+        else official_window
+    )
+    tx2_pass = entry_in_window(tx2, tx2_window)
+    tx2_official_pass = entry_in_window(tx2, official_window)
+    tx2_confirmed_range = hardware == 7 and tx2_pass and not tx2_official_pass
+    status = "pass" if tx1_pass and tx2_pass else "fail"
+    return {
+        "status": status,
+        "tx2_lnaw_status": "pass" if tx2_pass else "fail",
+        "tx1_lnah_status": "pass" if tx1_pass else "fail",
+        "tx2_lnaw_edge_exception": False,
+        "tx2_lnaw_confirmed_range": tx2_confirmed_range,
+        "reason": HW7_TX2_LNAW_ACCEPTANCE_REASON if tx2_confirmed_range else "",
+    }
+
+
+def row_rf_policy_status(row: dict[str, Any], *, hw: int | None) -> str:
+    status = str(row.get("rf_policy_status") or "")
+    if status in {"pass", "fail", "missing"}:
+        return status
+    if status == "edge" and hw == 7:
+        # Summaries created by the previous policy used "edge" for the now
+        # vendor-confirmed -35..-30 dBFS portion of the HW7 TX2 window.
+        return "pass"
+
+    # Backward-compatible fallback for summaries written before the explicit
+    # HW7 TX2/LNAW edge classification existed.
+    if hw not in PLATEAU_WINDOWS:
+        return "fail"
+    tx2 = row.get("tx2_lnaw_dbfs")
+    tx1 = row.get("tx1_lnah_dbfs")
+    if not isinstance(tx2, int | float) or not isinstance(tx1, int | float):
+        return "missing"
+    lower, upper = PLATEAU_WINDOWS[int(hw)]
+    tx2_lower = HW7_TX2_LNAW_ACCEPTANCE_WINDOW[0] if hw == 7 else lower
+    return (
+        "pass"
+        if tx2_lower <= float(tx2) <= upper and lower <= float(tx1) <= upper
+        else "fail"
+    )
+
+
+def row_rf_acceptance_candidate(
+    row: dict[str, Any],
+    *,
+    hw: int | None,
+) -> bool:
+    return row_rf_policy_status(row, hw=hw) == "pass"
+
+
+def row_tx2_amplitude_only_outlier(
+    row: dict[str, Any],
+    *,
+    hw: int | None,
+) -> bool:
+    if hw != 7 or row.get("command_timeout") is True:
+        return False
+    entries = row.get("rf_loopback")
+    if not isinstance(entries, list):
+        return False
+    tx2 = path_entry(entries, "TX_2", "LNA_W")
+    tx1 = path_entry(entries, "TX_1", "LNA_H")
+    if tx2 is None or tx1 is None or not entry_has_expected_tone(tx2):
+        return False
+    if not entry_in_window(tx1, PLATEAU_WINDOWS[7]):
+        return False
+    amplitude = tx2.get("dbfs")
+    return (
+        isinstance(amplitude, int | float)
+        and not entry_in_window(tx2, HW7_TX2_LNAW_ACCEPTANCE_WINDOW)
+    )
+
+
+def row_under_temperature_threshold(
+    row: dict[str, Any],
+    *,
+    max_acceptance_temp_c: float,
+) -> bool:
+    temp = row.get("temp_c")
+    return isinstance(temp, int | float) and float(temp) < max_acceptance_temp_c
+
+
+def row_temperature_threshold_pass(
+    row: dict[str, Any],
+    *,
+    max_acceptance_temp_c: float,
+) -> bool:
+    return row_under_temperature_threshold(
+        row,
+        max_acceptance_temp_c=max_acceptance_temp_c,
+    )
+
+
+def row_soak_continuity_candidate(row: dict[str, Any]) -> bool:
+    if row.get("command_timeout") is True:
+        return False
+    temp = row.get("temp_c")
+    tx2 = row.get("tx2_lnaw_dbfs")
+    tx1 = row.get("tx1_lnah_dbfs")
+    return (
+        isinstance(temp, int | float)
+        and isinstance(tx2, int | float)
+        and isinstance(tx1, int | float)
+    )
+
+
+def row_acceptance_candidate(
+    row: dict[str, Any],
+    *,
+    hw: int | None,
+    max_acceptance_temp_c: float,
+) -> bool:
+    return row_rf_acceptance_candidate(row, hw=hw) and row_under_temperature_threshold(
+        row,
+        max_acceptance_temp_c=max_acceptance_temp_c,
+    )
+
+
+def evaluate_plateau_rows(
+    rows: list[dict[str, Any]],
+    *,
+    hw: int | None,
+    stable_needed: int,
+    max_acceptance_temp_c: float,
+) -> dict[str, Any]:
+    if hw not in PLATEAU_WINDOWS:
+        return {
+            "name": "plateau",
+            "status": "fail",
+            "state": "plateau_unknown_hw_window",
+            "reason": f"No plateau acceptance window is defined for HW{hw}.",
+            "evidence": {"hw": hw, "rows": []},
+            "missing": [f"HW{hw} window"],
+            "blocked_actions": ["shipping_pass"],
+            "next_actions": ["identify_hardware_version"],
+        }
+    if not rows:
+        return {
+            "name": "plateau",
+            "status": "fail",
+            "state": "plateau_missing_rows",
+            "reason": "No plateau rows were provided.",
+            "evidence": {"hw": hw, "window_dbfs": window_object(hw), "rows": []},
+            "missing": ["plateau rows"],
+            "blocked_actions": ["shipping_pass"],
+            "next_actions": ["run_onboard_plateau"],
+        }
+
+    rf_window_stable = 0
+    best_rf_window_stable = 0
+    clean_under_temp_stable = 0
+    best_clean_under_temp_stable = 0
+    tx2_confirmed_range_rows = 0
+    context_rows = 0
+    missing_temp_rows = 0
+    continuity_fail_rows = 0
+    evidence_rows: list[dict[str, Any]] = []
+    row_reports: list[dict[str, Any]] = []
+    for row in rows:
+        rf_policy_status = row_rf_policy_status(row, hw=hw)
+        clean_rf_row = rf_policy_status == "pass"
+        rf_window_ok = clean_rf_row
+        under_temp_threshold = row_under_temperature_threshold(
+            row,
+            max_acceptance_temp_c=max_acceptance_temp_c,
+        )
+        continuity_ok = row_soak_continuity_candidate(row)
+        amplitude_only_outlier = row_tx2_amplitude_only_outlier(row, hw=hw)
+        accepted = rf_window_ok and under_temp_threshold
+        temp = row.get("temp_c")
+        if not isinstance(temp, int | float):
+            missing_temp_rows += 1
+        elif not under_temp_threshold:
+            context_rows += 1
+        if not continuity_ok:
+            continuity_fail_rows += 1
+        if bool(row.get("tx2_lnaw_confirmed_range")) or (
+            hw == 7
+            and clean_rf_row
+            and isinstance(row.get("tx2_lnaw_dbfs"), int | float)
+            and HW7_TX2_LNAW_ACCEPTANCE_WINDOW[0]
+                <= float(row["tx2_lnaw_dbfs"])
+                < PLATEAU_WINDOWS[7][0]
+        ):
+            tx2_confirmed_range_rows += 1
+        rf_window_stable = rf_window_stable + 1 if rf_window_ok else 0
+        best_rf_window_stable = max(best_rf_window_stable, rf_window_stable)
+
+        clean_under_temp_stable = (
+            clean_under_temp_stable + 1
+            if clean_rf_row and under_temp_threshold
+            else 0
+        )
+        best_clean_under_temp_stable = max(
+            best_clean_under_temp_stable,
+            clean_under_temp_stable,
+        )
+
+        report = {
+            "idx": row.get("idx"),
+            "temp_c": temp,
+            "loop_rc": row.get("loop_rc"),
+            "tx2_lnaw_dbfs": row.get("tx2_lnaw_dbfs"),
+            "tx1_lnah_dbfs": row.get("tx1_lnah_dbfs"),
+            "result": row.get("result"),
+            "rf_policy_status": rf_policy_status,
+            "rf_loopback_legacy_status": row.get("rf_loopback_legacy_status"),
+            "tx2_lnaw_status": row.get("tx2_lnaw_status"),
+            "tx1_lnah_status": row.get("tx1_lnah_status"),
+            "tx2_lnaw_edge_exception": False,
+            "tx2_lnaw_confirmed_range": bool(row.get("tx2_lnaw_confirmed_range")),
+            "tx2_lnaw_amplitude_only_outlier": amplitude_only_outlier,
+            "tx2_lnaw_tolerated_outlier": False,
+            "rf_window_candidate": rf_window_ok,
+            "rf_acceptance_candidate": accepted,
+            "rf_under_temp_candidate": accepted,
+            "temp_threshold_pass": under_temp_threshold,
+            "soak_continuity_candidate": continuity_ok,
+            "acceptance_candidate": accepted,
+        }
+        evidence_rows.append(report)
+        row_reports.append(
+            {
+                "row": row,
+                "report": report,
+                "rf_window_ok": rf_window_ok,
+                "under_temp": under_temp_threshold,
+                "continuity": continuity_ok,
+                "outlier": amplitude_only_outlier,
+            }
+        )
+
+    clean_qualified = best_clean_under_temp_stable >= stable_needed
+    tolerated_window: list[dict[str, Any]] = []
+    tolerated_outlier_deviation_db: float | None = None
+    if hw == 7 and len(row_reports) >= stable_needed + HW7_TX2_LNAW_ALLOWED_OUTLIERS:
+        window_size = stable_needed + HW7_TX2_LNAW_ALLOWED_OUTLIERS
+        for start in range(0, len(row_reports) - window_size + 1):
+            candidate = row_reports[start : start + window_size]
+            if not all(item["under_temp"] and item["continuity"] for item in candidate):
+                continue
+            accepted_rows = [item for item in candidate if item["rf_window_ok"]]
+            outlier_rows = [item for item in candidate if item["outlier"]]
+            if (
+                len(accepted_rows) != stable_needed
+                or len(outlier_rows) != HW7_TX2_LNAW_ALLOWED_OUTLIERS
+                or len(accepted_rows) + len(outlier_rows) != window_size
+            ):
+                continue
+            accepted_tx2 = [
+                float(item["row"]["tx2_lnaw_dbfs"])
+                for item in accepted_rows
+                if isinstance(item["row"].get("tx2_lnaw_dbfs"), int | float)
+            ]
+            outlier_tx2 = outlier_rows[0]["row"].get("tx2_lnaw_dbfs")
+            if len(accepted_tx2) != stable_needed or not isinstance(outlier_tx2, int | float):
+                continue
+            deviation = abs(float(outlier_tx2) - float(median(accepted_tx2)))
+            if deviation > HW7_TX2_LNAW_OUTLIER_MAX_DEVIATION_DB:
+                continue
+            tolerated_window = candidate
+            tolerated_outlier_deviation_db = deviation
+            break
+
+    tolerance_qualified = bool(tolerated_window)
+    tolerance_used = not clean_qualified and tolerance_qualified
+    tolerated_outlier_rows: list[Any] = []
+    if tolerance_used:
+        for item in tolerated_window:
+            if item["outlier"]:
+                item["report"]["tx2_lnaw_tolerated_outlier"] = True
+                item["row"]["tx2_lnaw_tolerated_outlier"] = True
+                tolerated_outlier_rows.append(item["row"].get("idx"))
+
+    qualified = clean_qualified or tolerance_qualified
+    best_under_temp_rf_stable = max(
+        best_clean_under_temp_stable,
+        stable_needed if tolerance_qualified else 0,
+    )
+    rf_status = "warn" if tolerance_used else ("pass" if qualified else "fail")
+    continuity_status = "pass" if continuity_fail_rows == 0 else "fail"
+    evidence = {
+        "hw": hw,
+        "window_dbfs": window_object(hw),
+        "tx1_lnah_acceptance_window_dbfs": window_object(hw),
+        "tx2_lnaw_acceptance_window_dbfs": tx2_window_object(hw),
+        "tx2_lnaw_edge_window_dbfs": {},
+        "tx2_lnaw_edge_max_span_db": None,
+        "rows": evidence_rows,
+        "best_stable_rf_rows": best_rf_window_stable,
+        "best_stable_under_temp_rf_rows": best_under_temp_rf_stable,
+        "best_stable_acceptance_rows": best_under_temp_rf_stable,
+        "best_stable_clean_under_temp_rf_rows": best_clean_under_temp_stable,
+        "best_stable_tx2_edge_under_temp_rf_rows": 0,
+        "best_stable_tx2_edge_span_db": None,
+        "tx2_lnaw_edge_rows": 0,
+        "tx2_lnaw_status": "pass" if qualified else "fail",
+        "tx2_lnaw_edge_exception": False,
+        "tx2_lnaw_confirmed_range_rows": tx2_confirmed_range_rows,
+        "tx2_lnaw_allowed_outliers": (
+            HW7_TX2_LNAW_ALLOWED_OUTLIERS if hw == 7 else 0
+        ),
+        "tx2_lnaw_outlier_max_deviation_db": (
+            HW7_TX2_LNAW_OUTLIER_MAX_DEVIATION_DB if hw == 7 else None
+        ),
+        "tx2_lnaw_outlier_tolerance_used": tolerance_used,
+        "tx2_lnaw_tolerated_outlier_rows": tolerated_outlier_rows,
+        "tx2_lnaw_tolerated_outlier_deviation_db": tolerated_outlier_deviation_db,
+        "tx2_lnaw_reason": (
+            HW7_TX2_LNAW_OUTLIER_REASON
+            if tolerance_used
+            else (HW7_TX2_LNAW_ACCEPTANCE_REASON if hw == 7 else "")
+        ),
+        "context_rows": context_rows,
+        "hot_rows": context_rows,
+        "missing_temp_rows": missing_temp_rows,
+        "continuity_fail_rows": continuity_fail_rows,
+        "stable_needed": stable_needed,
+        "max_acceptance_temp_c": max_acceptance_temp_c,
+        "rf_plateau_status": rf_status,
+        "soak_continuity_status": continuity_status,
+        "temperature_threshold_status": "pass" if qualified else "fail",
+        "temperature_limit_note": "RF acceptance uses rows below the temperature threshold; rows at or above the threshold are soak context.",
+    }
+    if qualified:
+        return {
+            "name": "plateau",
+            "status": "pass",
+            "state": (
+                "plateau_tx2_lnaw_single_outlier_tolerated"
+                if tolerance_used
+                else "plateau_rf_under_temp_pass"
+            ),
+            "reason": (
+                HW7_TX2_LNAW_OUTLIER_REASON
+                if tolerance_used
+                else f"RF plateau has at least {stable_needed} stable rows below {max_acceptance_temp_c:g} C."
+            ),
+            "evidence": evidence,
+            "missing": [],
+            "blocked_actions": [] if continuity_status == "pass" else ["shipping_pass"],
+            "next_actions": (
+                ["repeat_if_tx2_lnaw_outlier_recurs", "check_thermal_stability_and_soak_continuity"]
+                if tolerance_used
+                else ["check_thermal_stability_and_soak_continuity"]
+            ),
+        }
+
+    reason = f"RF plateau did not reach {stable_needed} stable passing rows below {max_acceptance_temp_c:g} C."
+    return {
+        "name": "plateau",
+        "status": "fail",
+        "state": "plateau_rf_under_temp_fail",
+        "reason": reason,
+        "evidence": evidence,
+        "missing": [],
+        "blocked_actions": ["shipping_pass"],
+        "next_actions": ["inspect_rf_path"],
+    }
+
+
+def window_object(hw: int | None) -> dict[str, float]:
+    if hw not in PLATEAU_WINDOWS:
+        return {}
+    lo, hi = PLATEAU_WINDOWS[int(hw)]
+    return {"min": lo, "max": hi}
+
+
+def tx2_window_object(hw: int | None) -> dict[str, float]:
+    if hw not in PLATEAU_WINDOWS:
+        return {}
+    if hw == 7:
+        lower, upper = HW7_TX2_LNAW_ACCEPTANCE_WINDOW
+    else:
+        lower, upper = PLATEAU_WINDOWS[int(hw)]
+    return {"min": lower, "max": upper}
+
+
+def tx2_window_text(hw: int | None) -> str:
+    window = tx2_window_object(hw)
+    if not window:
+        return "none"
+    return f"{window['min']:g}..{window['max']:g}dBFS"
+
+
+def parse_hardware(text: str) -> int | None:
+    for pattern in (
+        r"Hardware version:\s*(\d+)",
+        r"\bHW=(\d+)\b",
+        r"\bhardware\s+(\d+)\b",
+    ):
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def guess_serial(text: str) -> str:
+    for pattern in (
+        r"serial=([^\s,\]]+)",
+        r"Serial number\s*:\s*([^\s]+)",
+        r"\bserial\s+0x([0-9A-Fa-f]+)\b",
+    ):
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if match:
+            return match.group(1)
+    return ""
+
+
+def sanitize_label(text: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", text.strip())
+    return cleaned.strip("-")[:64] or "dut"
+
+
+def tsv_value(value: Any) -> str:
+    if isinstance(value, int | float):
+        return f"{float(value):.3f}".rstrip("0").rstrip(".")
+    return ""
+
+
+def format_optional(value: Any) -> str:
+    if isinstance(value, int | float):
+        return f"{float(value):.1f}"
+    return "missing"
+
+
+def evaluate_thermal_observer(
+    rows: list[dict[str, Any]],
+    *,
+    min_soak_seconds: float,
+    thermal_window_seconds: float,
+    thermal_window_min_samples: int,
+    thermal_slope_limit_c_per_min: float,
+    thermal_window_span_limit_c: float,
+    high_watermark_epsilon_c: float,
+    high_watermark_hold_seconds: float,
+) -> dict[str, Any]:
+    samples: list[tuple[float, float]] = []
+    for row in rows:
+        elapsed = row.get("elapsed_s")
+        temp = row.get("temp_c")
+        if isinstance(elapsed, int | float) and isinstance(temp, int | float):
+            samples.append((float(elapsed), float(temp)))
+
+    if not samples:
+        return {
+            "stable": False,
+            "status": "warn",
+            "state": "thermal_missing",
+            "reason": "No valid temperature samples were recorded.",
+            "sample_count": 0,
+        }
+
+    last_elapsed = samples[-1][0]
+    final_temp = samples[-1][1]
+    actual_high_temp = max(temp for _, temp in samples)
+    meaningful_high_temp = samples[0][1]
+    meaningful_high_time = samples[0][0]
+    for elapsed, temp in samples[1:]:
+        if temp > meaningful_high_temp + high_watermark_epsilon_c:
+            meaningful_high_temp = temp
+            meaningful_high_time = elapsed
+    high_hold = max(0.0, last_elapsed - meaningful_high_time)
+
+    window_start = max(samples[0][0], last_elapsed - thermal_window_seconds)
+    window = [(elapsed, temp) for elapsed, temp in samples if elapsed >= window_start]
+    window_temps = [temp for _, temp in window]
+    window_span = max(window_temps) - min(window_temps) if window_temps else None
+    window_actual_seconds = window[-1][0] - window[0][0] if len(window) >= 2 else 0.0
+    slope = linear_slope_c_per_min(window)
+
+    stable = False
+    state = "thermal_observing"
+    reason = "Thermal observation is still collecting samples."
+    if last_elapsed < min_soak_seconds:
+        state = "thermal_min_soak"
+        reason = f"Minimum soak time has not elapsed ({last_elapsed:.1f}s < {min_soak_seconds:.1f}s)."
+    elif len(window) < thermal_window_min_samples:
+        state = "thermal_window_short"
+        reason = f"Thermal window has {len(window)} samples; needs {thermal_window_min_samples}."
+    elif window_span is None:
+        state = "thermal_window_missing"
+        reason = "Thermal window has no valid temperature samples."
+    elif window_span > thermal_window_span_limit_c:
+        state = "thermal_window_span_high"
+        reason = f"Thermal window span {window_span:.2f} C exceeds {thermal_window_span_limit_c:.2f} C."
+    elif slope is None:
+        state = "thermal_slope_missing"
+        reason = "Thermal window needs at least two timed samples for slope."
+    elif abs(slope) > thermal_slope_limit_c_per_min:
+        state = "thermal_slope_high"
+        reason = f"Thermal slope {slope:.2f} C/min exceeds {thermal_slope_limit_c_per_min:.2f} C/min."
+    elif high_hold < high_watermark_hold_seconds:
+        state = "thermal_high_watermark_recent"
+        reason = f"Temperature high watermark hold {high_hold:.1f}s is below {high_watermark_hold_seconds:.1f}s."
+    else:
+        stable = True
+        state = "thermal_stable"
+        reason = "Thermal trend is flat within the configured time/window limits."
+
+    return {
+        "stable": stable,
+        "status": "pass" if stable else "warn",
+        "state": state,
+        "reason": reason,
+        "sample_count": len(samples),
+        "elapsed_s": round(last_elapsed, 3),
+        "final_temp_c": round(final_temp, 3),
+        "high_temp_c": round(actual_high_temp, 3),
+        "meaningful_high_temp_c": round(meaningful_high_temp, 3),
+        "meaningful_high_elapsed_s": round(meaningful_high_time, 3),
+        "high_watermark_hold_s": round(high_hold, 3),
+        "window_seconds": round(window_actual_seconds, 3),
+        "window_target_seconds": thermal_window_seconds,
+        "window_samples": len(window),
+        "window_min_temp_c": round(min(window_temps), 3) if window_temps else None,
+        "window_max_temp_c": round(max(window_temps), 3) if window_temps else None,
+        "window_span_c": round(window_span, 3) if window_span is not None else None,
+        "window_slope_c_per_min": round(slope, 3) if slope is not None else None,
+        "min_soak_seconds": min_soak_seconds,
+        "thermal_window_min_samples": thermal_window_min_samples,
+        "thermal_slope_limit_c_per_min": thermal_slope_limit_c_per_min,
+        "thermal_window_span_limit_c": thermal_window_span_limit_c,
+        "high_watermark_epsilon_c": high_watermark_epsilon_c,
+        "high_watermark_hold_seconds": high_watermark_hold_seconds,
+    }
+
+
+def linear_slope_c_per_min(samples: list[tuple[float, float]]) -> float | None:
+    if len(samples) < 2:
+        return None
+    mean_t = sum(elapsed for elapsed, _ in samples) / len(samples)
+    mean_temp = sum(temp for _, temp in samples) / len(samples)
+    denom = sum((elapsed - mean_t) ** 2 for elapsed, _ in samples)
+    if denom <= 0.0:
+        return 0.0
+    slope_c_per_s = sum((elapsed - mean_t) * (temp - mean_temp) for elapsed, temp in samples) / denom
+    return slope_c_per_s * 60.0
+
+
+def quicktest_self_test_text(
+    *,
+    tx2_dbfs: float,
+    tx1_dbfs: float = -28.0,
+    tx2_freq_mhz: float = EXPECTED_TONE_MHZ,
+    tx1_freq_mhz: float = EXPECTED_TONE_MHZ,
+    temp_c: float = 48.0,
+    hardware: int = 7,
+) -> str:
+    lower, upper = PLATEAU_WINDOWS[hardware]
+    tx2_result = "PASSED" if lower <= tx2_dbfs <= upper else "FAILED"
+    tx1_result = "PASSED" if lower <= tx1_dbfs <= upper else "FAILED"
+    return f"""
+Chip temperature: {temp_c:g} C
+->VCTCXO test
+  Results : 6710879 (min); 6710896 (max) - FAILED
+->Run Tests (TX_2 -> LNA_W):
+  CH0 (SXR=1000.0MHz, SXT=1005.0MHz): Result:({tx2_dbfs:.1f} dBFS, {tx2_freq_mhz:.2f} MHz) - {tx2_result}
+->Run Tests (TX_1 -> LNA_H):
+  CH0 (SXR=2100.0MHz, SXT=2105.0MHz): Result:({tx1_dbfs:.1f} dBFS, {tx1_freq_mhz:.2f} MHz) - {tx1_result}
+"""
+
+
+def run_self_test() -> None:
+    confirmed_row = plateau_row_from_quicktest(
+        1,
+        quicktest_self_test_text(tx2_dbfs=-32.6),
+        1,
+        hardware=7,
+    )
+    assert confirmed_row["result"] == "PASS"
+    assert confirmed_row["loop_rc"] == 0
+    assert confirmed_row["legacy_loop_rc"] == 1
+    assert confirmed_row["rf_policy_status"] == "pass"
+    assert confirmed_row["tx2_lnaw_status"] == "pass"
+    assert confirmed_row["tx1_lnah_status"] == "pass"
+    assert confirmed_row["tx2_lnaw_edge_exception"] is False
+    assert confirmed_row["tx2_lnaw_confirmed_range"] is True
+    assert confirmed_row["vctcxo_status"] == "bom_exception"
+
+    confirmed_rows = [
+        plateau_row_from_quicktest(
+            idx,
+            quicktest_self_test_text(tx2_dbfs=amplitude),
+            1,
+            hardware=7,
+        )
+        for idx, amplitude in enumerate((-32.2, -31.9, -32.1), start=1)
+    ]
+    confirmed_gate = evaluate_plateau_rows(
+        confirmed_rows,
+        hw=7,
+        stable_needed=3,
+        max_acceptance_temp_c=50.0,
+    )
+    confirmed_evidence = confirmed_gate["evidence"]
+    assert confirmed_gate["status"] == "pass"
+    assert confirmed_gate["state"] == "plateau_rf_under_temp_pass"
+    assert confirmed_evidence["rf_plateau_status"] == "pass"
+    assert confirmed_evidence["tx2_lnaw_status"] == "pass"
+    assert confirmed_evidence["tx2_lnaw_edge_exception"] is False
+    assert confirmed_evidence["tx2_lnaw_confirmed_range_rows"] == 3
+    assert confirmed_evidence["tx2_lnaw_outlier_tolerance_used"] is False
+
+    one_outlier_rows = [
+        plateau_row_from_quicktest(
+            idx,
+            quicktest_self_test_text(tx2_dbfs=amplitude),
+            1 if amplitude < -30.0 else 0,
+            hardware=7,
+        )
+        for idx, amplitude in enumerate((-32.2, -35.1, -32.1, -32.3), start=1)
+    ]
+    one_outlier_gate = evaluate_plateau_rows(
+        one_outlier_rows,
+        hw=7,
+        stable_needed=3,
+        max_acceptance_temp_c=50.0,
+    )
+    one_outlier_evidence = one_outlier_gate["evidence"]
+    assert one_outlier_gate["status"] == "pass"
+    assert one_outlier_gate["state"] == "plateau_tx2_lnaw_single_outlier_tolerated"
+    assert one_outlier_evidence["rf_plateau_status"] == "warn"
+    assert one_outlier_evidence["tx2_lnaw_status"] == "pass"
+    assert one_outlier_evidence["tx2_lnaw_outlier_tolerance_used"] is True
+    assert one_outlier_evidence["tx2_lnaw_tolerated_outlier_rows"] == [2]
+    assert one_outlier_evidence["tx2_lnaw_tolerated_outlier_deviation_db"] <= 3.0
+
+    two_outlier_rows = [
+        plateau_row_from_quicktest(
+            idx,
+            quicktest_self_test_text(tx2_dbfs=amplitude),
+            1,
+            hardware=7,
+        )
+        for idx, amplitude in enumerate((-32.2, -35.1, -32.1, -35.2), start=1)
+    ]
+    two_outlier_gate = evaluate_plateau_rows(
+        two_outlier_rows,
+        hw=7,
+        stable_needed=3,
+        max_acceptance_temp_c=50.0,
+    )
+    assert two_outlier_gate["status"] == "fail"
+
+    severe_rows = [
+        plateau_row_from_quicktest(
+            idx,
+            quicktest_self_test_text(tx2_dbfs=amplitude),
+            1,
+            hardware=7,
+        )
+        for idx, amplitude in enumerate((-32.2, -51.0, -32.1, -32.3), start=1)
+    ]
+    severe_gate = evaluate_plateau_rows(
+        severe_rows,
+        hw=7,
+        stable_needed=3,
+        max_acceptance_temp_c=50.0,
+    )
+    assert severe_gate["status"] == "fail"
+
+    wrong_tone_row = plateau_row_from_quicktest(
+        1,
+        quicktest_self_test_text(tx2_dbfs=-32.6, tx2_freq_mhz=4.80),
+        1,
+        hardware=7,
+    )
+    assert wrong_tone_row["rf_policy_status"] == "fail"
+
+    tx1_failure_row = plateau_row_from_quicktest(
+        1,
+        quicktest_self_test_text(tx2_dbfs=-32.6, tx1_dbfs=-35.0),
+        1,
+        hardware=7,
+    )
+    assert tx1_failure_row["rf_policy_status"] == "fail"
+
+    hw5_row = plateau_row_from_quicktest(
+        1,
+        quicktest_self_test_text(
+            tx2_dbfs=-32.6,
+            tx1_dbfs=-30.0,
+            hardware=5,
+        ),
+        0,
+        hardware=5,
+    )
+    assert hw5_row["rf_policy_status"] == "pass"
+    assert hw5_row["tx2_lnaw_edge_exception"] is False
+
+    print("limejig-onboard-plateau self-test ok")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Run the LimeJig user-defined onboard thermal-equilibrium plateau."
+    )
+    parser.add_argument("--dut-id", help="operator label or serial for this DUT")
+    parser.add_argument(
+        "--output-dir",
+        default=os.environ.get("LIMEJIG_BATCH_LOG_DIR", "~/limejig-batch-logs"),
+        help="directory for per-DUT logs, default: %(default)s",
+    )
+    parser.add_argument("--max-iters", type=int, default=160)
+    parser.add_argument(
+        "--stable-needed", type=int, default=int(THERMAL_DEFAULTS["stable_rows"])
+    )
+    parser.add_argument("--min-temp-stable-iters", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--temp-stable-needed", type=int, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--min-soak-seconds", type=float, default=float(THERMAL_DEFAULTS["min_soak_seconds"])
+    )
+    parser.add_argument(
+        "--max-soak-seconds", type=float, default=float(THERMAL_DEFAULTS["max_soak_seconds"])
+    )
+    parser.add_argument(
+        "--thermal-window-seconds", type=float, default=float(THERMAL_DEFAULTS["window_seconds"])
+    )
+    parser.add_argument(
+        "--thermal-window-min-samples",
+        type=int,
+        default=int(THERMAL_DEFAULTS["window_min_samples"]),
+    )
+    parser.add_argument(
+        "--thermal-slope-limit-c-per-min",
+        type=float,
+        default=float(THERMAL_DEFAULTS["slope_limit_c_per_min"]),
+    )
+    parser.add_argument(
+        "--thermal-window-span-limit-c",
+        type=float,
+        default=float(THERMAL_DEFAULTS["window_span_limit_c"]),
+    )
+    parser.add_argument(
+        "--high-watermark-epsilon-c",
+        type=float,
+        default=float(THERMAL_DEFAULTS["high_watermark_epsilon_c"]),
+    )
+    parser.add_argument(
+        "--high-watermark-hold-seconds",
+        type=float,
+        default=float(THERMAL_DEFAULTS["high_watermark_hold_seconds"]),
+    )
+    parser.add_argument(
+        "--max-acceptance-temp-c",
+        type=float,
+        default=float(THERMAL_DEFAULTS["max_acceptance_temp_c"]),
+    )
+    parser.add_argument("--sleep-seconds", type=float, default=1.0)
+    parser.add_argument("--quicktest-timeout", type=int, default=180)
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args()
+
+    if args.self_test:
+        run_self_test()
+        return 0
+
+    if args.max_iters <= 0:
+        raise SystemExit("--max-iters must be positive")
+    if args.stable_needed <= 0:
+        raise SystemExit("--stable-needed must be positive")
+    if args.min_soak_seconds < 0 or args.max_soak_seconds <= 0:
+        raise SystemExit("soak time arguments must be positive")
+    if args.max_soak_seconds < args.min_soak_seconds:
+        raise SystemExit("--max-soak-seconds must be >= --min-soak-seconds")
+    if args.thermal_window_seconds <= 0 or args.thermal_window_min_samples <= 1:
+        raise SystemExit("thermal window arguments must be positive")
+    if args.thermal_slope_limit_c_per_min <= 0 or args.thermal_window_span_limit_c <= 0:
+        raise SystemExit("thermal stability limits must be positive")
+    if args.high_watermark_epsilon_c < 0 or args.high_watermark_hold_seconds < 0:
+        raise SystemExit("high-watermark arguments must be non-negative")
+    if args.sleep_seconds < 0:
+        raise SystemExit("--sleep-seconds must be non-negative")
+    return PlateauRun(args).run_all()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

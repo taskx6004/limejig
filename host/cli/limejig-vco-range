@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Run a guarded nonpersistent LimeSDR Mini VCO tuning sweep."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from typing import Any
+
+
+SOURCE_PYTHON_DIR = Path(__file__).resolve().parents[1] / "python"
+if SOURCE_PYTHON_DIR.is_dir():
+    sys.path.insert(0, str(SOURCE_PYTHON_DIR))
+
+from limejig_runtime.records import write_summary_json
+
+
+DEFAULT_BEGIN_MHZ = 100
+DEFAULT_END_MHZ = 3800
+DEFAULT_STEP_MHZ = 100
+DEFAULT_SAMPLE_RATE = 10_000_000
+DEFAULT_RX_LPF = 5_000_000
+
+
+class VcoRun:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.failures: list[str] = []
+        self.warnings: list[str] = []
+        self.commands: list[dict[str, Any]] = []
+        self.points: list[dict[str, Any]] = []
+        self.run_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        label = sanitize_label(args.dut_id) if args.dut_id else "vco"
+        self.run_dir = (Path(args.output_dir).expanduser() / f"{self.run_id}-vco-{label}").resolve()
+        self.run_dir.mkdir(parents=True, exist_ok=False)
+        self.log_path = self.run_dir / "vco-range.log"
+        self.summary_path = self.run_dir / "summary.json"
+        self.serial_guess = ""
+        self.image: dict[str, Any] = {}
+
+    def log(self, text: str) -> None:
+        print(text)
+        with self.log_path.open("a", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.write("\n")
+
+    def require_tools(self, names: list[str]) -> None:
+        for name in names:
+            if shutil.which(name) is None:
+                self.failures.append(f"missing command: {name}")
+
+    def run(
+        self,
+        name: str,
+        argv: list[str],
+        timeout: int,
+        *,
+        required: bool = True,
+        expect: str | None = None,
+    ) -> subprocess.CompletedProcess[str] | None:
+        quoted = " ".join(shlex.quote(item) for item in argv)
+        self.log(f"$ {quoted}")
+        timed_out = False
+        try:
+            completed = subprocess.run(
+                argv,
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            stdout = exc.stdout if isinstance(exc.stdout, str) else ""
+            stderr = exc.stderr if isinstance(exc.stderr, str) else ""
+            completed = subprocess.CompletedProcess(argv, 124, stdout, stderr)
+
+        stdout = completed.stdout or ""
+        stderr = completed.stderr or ""
+        if stdout.strip():
+            self.log(stdout.rstrip())
+        if stderr.strip():
+            self.log(stderr.rstrip())
+        self.log(f"{name}: exit {completed.returncode}{' timeout' if timed_out else ''}")
+
+        ok = completed.returncode == 0 and not timed_out
+        if expect is not None and expect not in stdout and expect not in stderr:
+            ok = False
+            self.failures.append(f"{name}: expected {expect!r}")
+        if required and not ok:
+            self.failures.append(f"{name}: command failed")
+
+        self.commands.append(
+            {
+                "name": name,
+                "argv": argv,
+                "exit_code": completed.returncode,
+                "timeout": timed_out,
+                "required": required,
+                "ok": ok,
+            }
+        )
+        return completed
+
+    def run_all(self) -> int:
+        if self.args.begin_mhz <= 0 or self.args.end_mhz < self.args.begin_mhz or self.args.step_mhz <= 0:
+            self.failures.append("invalid sweep range")
+        self.require_tools(["limejig", "limeDevice", "limeConfig"])
+        if self.failures:
+            self.write_summary()
+            return 2
+
+        self.log(f"run_id={self.run_id}")
+        self.log(f"dut_id={self.args.dut_id or ''}")
+        self.log("scope=guarded nonpersistent VCO tuning sweep through LimeSuiteNG")
+
+        self.run("pico test-info", ["limejig", "test-info"], 10, expect="LIMEJ1 1.0")
+        self.run("pico safe", ["limejig", "safe"], 10, expect="guarded_reset")
+        self.run("pico status", ["limejig", "status"], 10, expect="guarded_reset")
+        self.run("DUT 5V armed", ["limejig", "power-status"], 10, expect="power=on")
+
+        identity = self.run("ng identity", ["limeDevice", "--full"], 20, expect="LimeSDR")
+        if identity is not None:
+            self.image = parse_identity(identity.stdout + "\n" + identity.stderr)
+            self.serial_guess = str(self.image.get("serial") or "")
+            image_warning = classify_image(self.image)
+            if image_warning:
+                self.warnings.append(image_warning)
+                self.log(f"WARN {image_warning}")
+
+        if self.failures:
+            self.run("post-test pico safe", ["limejig", "safe"], 10, expect="guarded_reset")
+            self.write_summary()
+            return 1
+
+        for mhz in range(self.args.begin_mhz, self.args.end_mhz + 1, self.args.step_mhz):
+            hz = mhz * 1_000_000
+            completed = self.run(
+                f"rx tune {mhz} MHz",
+                [
+                    "limeConfig",
+                    "--initialize",
+                    f"--samplerate={self.args.samplerate}",
+                    "--rxen=1",
+                    f"--rxlo={hz}",
+                    f"--rxlpf={self.args.rxlpf}",
+                    "--log=info",
+                ],
+                self.args.point_timeout,
+            )
+            ok = completed is not None and completed.returncode == 0
+            self.points.append(
+                {
+                    "mhz": mhz,
+                    "hz": hz,
+                    "status": "pass" if ok else "fail",
+                    "exit_code": completed.returncode if completed is not None else 127,
+                }
+            )
+
+        self.run("post-test pico safe", ["limejig", "safe"], 10, expect="guarded_reset")
+        failed_points = [point for point in self.points if point["status"] != "pass"]
+        if failed_points:
+            self.failures.append(f"vco sweep failed at {len(failed_points)} point(s)")
+
+        self.write_summary()
+        passed = len(self.points) - len(failed_points)
+        total = len(self.points)
+        result = "pass" if not self.failures else "fail"
+        self.log(f"vco_result={result} points={passed}/{total} summary={self.summary_path}")
+        return 0 if not self.failures else 1
+
+    def write_summary(self) -> None:
+        failed_points = [point for point in self.points if point["status"] != "pass"]
+        summary = {
+            "run_id": self.run_id,
+            "dut_id": self.args.dut_id or "",
+            "serial_guess": self.serial_guess,
+            "status": "fail" if self.failures else "pass",
+            "failures": self.failures,
+            "warnings": self.warnings,
+            "run_dir": str(self.run_dir),
+            "log_path": str(self.log_path),
+            "summary_path": str(self.summary_path),
+            "image": self.image,
+            "sweep": {
+                "begin_mhz": self.args.begin_mhz,
+                "end_mhz": self.args.end_mhz,
+                "step_mhz": self.args.step_mhz,
+                "samplerate": self.args.samplerate,
+                "rxlpf": self.args.rxlpf,
+                "points": len(self.points),
+                "passed": len(self.points) - len(failed_points),
+                "failed": len(failed_points),
+            },
+            "points": self.points,
+            "commands": self.commands,
+        }
+        write_summary_json(
+            self.summary_path,
+            summary,
+            tool_name="limejig-vco-range",
+        )
+        self.log(f"summary={self.summary_path}")
+
+
+def sanitize_label(text: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_.-]+", "-", text.strip())
+    return clean.strip("-")[:64] or "dut"
+
+
+def parse_identity(text: str) -> dict[str, Any]:
+    image: dict[str, Any] = {}
+    serial = first_match(text, r"serial=([^\s,\]]+)")
+    if not serial:
+        serial = first_match(text, r"Serial number\s*:\s*([^\s]+)")
+    if serial:
+        image["serial"] = serial
+    for key, pattern in {
+        "firmware": r"Firmware version\s*:\s*(\d+)",
+        "hardware": r"Hardware version\s*:\s*(\d+)",
+        "protocol": r"Protocol version\s*:\s*(\d+)",
+        "gateware_version": r"Gateware version\s*:\s*(\d+)",
+        "gateware_revision": r"Gateware revision\s*:\s*(\d+)",
+    }.items():
+        value = first_match(text, pattern)
+        if value:
+            image[key] = int(value)
+    target = first_match(text, r"Gateware target board\s*:\s*([^\n\r]+)")
+    if target:
+        image["target"] = target.strip()
+    return image
+
+
+def classify_image(image: dict[str, Any]) -> str:
+    fw = image.get("firmware")
+    hw = image.get("hardware")
+    gw = image.get("gateware_version")
+    rev = image.get("gateware_revision")
+    target = str(image.get("target") or "")
+    known = {
+        (6, 7, 2, 2),
+        (6, 7, 2, 7),
+        (11, 7, 3, 7),
+    }
+    if (fw, hw, gw, rev) in known:
+        return ""
+    if target and "LimeSDR-Mini" in target and fw is not None and gw is not None:
+        return f"unknown Mini image FW={fw} GW={gw}.{rev}; running nonpersistent sweep anyway"
+    return "could not classify DUT image; running nonpersistent sweep anyway"
+
+
+def first_match(text: str, pattern: str) -> str:
+    match = re.search(pattern, text)
+    return match.group(1).strip() if match else ""
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dut-id", default="")
+    parser.add_argument("--output-dir", default="~/limejig-batch-logs")
+    parser.add_argument("--begin-mhz", type=int, default=DEFAULT_BEGIN_MHZ)
+    parser.add_argument("--end-mhz", type=int, default=DEFAULT_END_MHZ)
+    parser.add_argument("--step-mhz", type=int, default=DEFAULT_STEP_MHZ)
+    parser.add_argument("--samplerate", type=int, default=DEFAULT_SAMPLE_RATE)
+    parser.add_argument("--rxlpf", type=int, default=DEFAULT_RX_LPF)
+    parser.add_argument("--point-timeout", type=int, default=30)
+    return parser.parse_args()
+
+
+def main() -> int:
+    return VcoRun(parse_args()).run_all()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,718 @@
+#!/usr/bin/env python3
+"""Run a guarded FT601/RF batch DUT smoke test on a LimeJig CM5."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from typing import Any
+
+
+SOURCE_PYTHON_DIR = Path(__file__).resolve().parents[1] / "python"
+if SOURCE_PYTHON_DIR.is_dir():
+    sys.path.insert(0, str(SOURCE_PYTHON_DIR))
+
+from limejig_runtime.policy import acceptance_policy, policy_reference
+from limejig_runtime.records import write_summary_json
+
+
+DEFAULT_SAMPLES = 32768
+ACCEPTANCE_POLICY = acceptance_policy()
+POLICY_REFERENCE = policy_reference()
+HARDWARE_POLICY = ACCEPTANCE_POLICY["hardware"]
+EXPECTED_TONE_MHZ = float(ACCEPTANCE_POLICY["tone"]["expected_mhz"])
+TONE_TOLERANCE_MHZ = float(ACCEPTANCE_POLICY["tone"]["tolerance_mhz"])
+
+
+class BatchRun:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.failures: list[str] = []
+        self.warnings: list[str] = []
+        self.commands: list[dict[str, Any]] = []
+        self.run_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        label = sanitize_label(args.dut_id) if args.dut_id else "unlabeled"
+        self.run_dir = (Path(args.output_dir).expanduser() / f"{self.run_id}-{label}").resolve()
+        self.run_dir.mkdir(parents=True, exist_ok=False)
+        self.log_path = self.run_dir / "run.log"
+        self.summary_path = self.run_dir / "summary.json"
+        self.rx_path = self.run_dir / "ng-rx.i16"
+        self.serial_guess = ""
+        self.hardware: int | None = None
+        self.pico_test_info = ""
+        self.rf_loopback: list[dict[str, Any]] = []
+        self.rf_loopback_policy: dict[str, Any] = {"status": "missing"}
+        self.vctcxo: dict[str, Any] = {"status": "missing"}
+
+    def log(self, text: str) -> None:
+        print(text)
+        with self.log_path.open("a", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.write("\n")
+
+    def require_tools(self, names: list[str]) -> None:
+        for name in names:
+            if shutil.which(name) is None:
+                self.failures.append(f"missing command: {name}")
+
+    def run(
+        self,
+        name: str,
+        argv: list[str],
+        timeout: int,
+        *,
+        required: bool = True,
+        expect: str | None = None,
+        allow_fail: bool = False,
+    ) -> subprocess.CompletedProcess[str] | None:
+        quoted = " ".join(shlex.quote(item) for item in argv)
+        self.log(f"$ {quoted}")
+        timed_out = False
+        try:
+            completed = subprocess.run(
+                argv,
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            stdout = exc.stdout if isinstance(exc.stdout, str) else ""
+            stderr = exc.stderr if isinstance(exc.stderr, str) else ""
+            completed = subprocess.CompletedProcess(argv, 124, stdout, stderr)
+
+        stdout = completed.stdout or ""
+        stderr = completed.stderr or ""
+        if stdout.strip():
+            self.log(stdout.rstrip())
+        if stderr.strip():
+            self.log(stderr.rstrip())
+        self.log(f"{name}: exit {completed.returncode}{' timeout' if timed_out else ''}")
+
+        ok = completed.returncode == 0 and not timed_out
+        if expect is not None and expect not in stdout:
+            ok = False
+            self.failures.append(f"{name}: expected {expect!r}")
+        if required and not ok and not allow_fail:
+            self.failures.append(f"{name}: command failed")
+
+        self.commands.append(
+            {
+                "name": name,
+                "argv": argv,
+                "exit_code": completed.returncode,
+                "timeout": timed_out,
+                "required": required,
+                "ok": ok or allow_fail,
+            }
+        )
+        return completed
+
+    def run_all(self) -> int:
+        required = ["limejig", "limeDevice", "limeutilng", "limeConfig", "limeTRX"]
+        if not self.args.skip_legacy:
+            required.append("LimeUtil")
+        if self.args.quicktest or self.args.require_rf_loopback:
+            required.append("LimeQuickTest")
+        self.require_tools(required)
+        if self.failures:
+            self.write_summary()
+            return 2
+
+        self.log(f"run_id={self.run_id}")
+        self.log(f"dut_id={self.args.dut_id or ''}")
+        self.log(
+            "policy_id={policy_id} policy_version={policy_version} policy_sha256={sha256}".format(
+                **POLICY_REFERENCE
+            )
+        )
+        self.log("scope=safe-RP2040 interlock plus FT601 LimeSuite tests on an armed DUT")
+
+        self.run("lsusb", ["lsusb"], 10, required=False)
+        self.run("power sample", ["vcgencmd", "get_throttled"], 10, required=False)
+
+        test_info = self.run(
+            "pico test-info",
+            ["limejig", "test-info"],
+            10,
+            expect="LIMEJ1 1.0",
+        )
+        if test_info is not None:
+            self.pico_test_info = (test_info.stdout or "").strip()
+
+        self.run(
+            "pico safe",
+            ["limejig", "safe"],
+            10,
+            expect="guarded_reset",
+        )
+        self.run(
+            "pico status",
+            ["limejig", "status"],
+            10,
+            expect="guarded_reset",
+        )
+        self.run(
+            "DUT 5V armed",
+            ["limejig", "power-status"],
+            10,
+            expect="power=on",
+        )
+
+        ng_full = self.run(
+            "ng identity",
+            ["limeDevice", "--full"],
+            20,
+            expect="LimeSDR",
+        )
+        if ng_full is not None:
+            self.serial_guess = guess_serial(ng_full.stdout)
+            self.hardware = parse_hardware(
+                "\n".join([ng_full.stdout or "", ng_full.stderr or ""])
+            )
+            if self.hardware is not None:
+                self.log(f"hardware={self.hardware}")
+
+        self.run(
+            "ng wrapper identity",
+            ["limeutilng", "--full"],
+            20,
+            expect="LimeSDR",
+        )
+
+        if not self.args.skip_legacy:
+            self.run("legacy find", ["LimeUtil", "--find"], 20, expect="LimeSDR")
+            self.run(
+                "legacy open",
+                ["LimeUtil", "--make=module=FT601"],
+                25,
+                expect="Device name:",
+            )
+
+        self.run(
+            "ng initialize rx",
+            [
+                "limeConfig",
+                "--initialize",
+                f"--samplerate={self.args.samplerate}",
+                "--rxen=1",
+                f"--rxlo={self.args.rxlo}",
+                f"--rxlpf={self.args.rxlpf}",
+                "--log=info",
+            ],
+            45,
+        )
+
+        if not self.args.skip_rx:
+            self.run(
+                "ng rx stream",
+                [
+                    "limeTRX",
+                    f"--samplesCount={self.args.samples}",
+                    f"--output={self.rx_path}",
+                    "--linkFormat=I16",
+                    "--log=info",
+                ],
+                60,
+            )
+            if self.rx_path.exists():
+                self.log(f"rx_bytes={self.rx_path.stat().st_size}")
+                self.log(f"rx_sha256={sha256_file(self.rx_path)}")
+            else:
+                self.failures.append("ng rx stream: output file missing")
+
+        run_quicktest = self.args.quicktest or self.args.require_rf_loopback
+        if run_quicktest:
+            quicktest = self.run(
+                "legacy quicktest",
+                ["LimeQuickTest", "--no-gui"],
+                180,
+                # LimeQuickTest's return code embeds legacy HW7 limits. Capture
+                # first, then apply the versioned board policy below.
+                allow_fail=True,
+            )
+            if quicktest is not None:
+                quicktest_text = "\n".join([quicktest.stdout or "", quicktest.stderr or ""])
+                if self.hardware is None:
+                    self.hardware = parse_hardware(quicktest_text)
+                    if self.hardware is not None:
+                        self.log(f"hardware={self.hardware} source=legacy-quicktest-fallback")
+                self.rf_loopback = parse_quicktest_rf_loopback(quicktest_text)
+                self.rf_loopback_policy = classify_rf_loopback(
+                    self.rf_loopback,
+                    hardware=self.hardware,
+                )
+                self.vctcxo = classify_vctcxo(
+                    quicktest_text,
+                    hardware=self.hardware,
+                )
+                if self.rf_loopback:
+                    for index, entry in enumerate(self.rf_loopback, start=1):
+                        self.log(
+                            "rf_loopback[{index}]={path} {dbfs:.1f} dBFS at {freq:.2f} MHz legacy={result} policy={policy}".format(
+                                index=index,
+                                path=entry.get("path") or f"CH{entry.get('channel', '?')}",
+                                dbfs=entry["dbfs"],
+                                freq=entry["freq_mhz"],
+                                result=entry["result"],
+                                policy=entry.get("policy_status", "not_applicable"),
+                            )
+                        )
+                    self.log(
+                        "rf_loopback_legacy_status={legacy} rf_loopback_policy_status={policy}".format(
+                            legacy=rf_loopback_status(self.rf_loopback),
+                            policy=self.rf_loopback_policy.get("status", "missing"),
+                        )
+                    )
+                elif self.args.require_rf_loopback:
+                    self.failures.append("legacy quicktest rf loopback: no RF loopback results")
+
+                if (
+                    self.args.require_rf_loopback
+                    and self.rf_loopback
+                    and self.rf_loopback_policy.get("status") != "pass"
+                ):
+                    self.failures.append(
+                        "quicktest RF loopback did not pass the versioned LimeJig policy: "
+                        + str(self.rf_loopback_policy.get("reason") or "missing policy evidence")
+                    )
+
+                if quicktest.returncode != 0 and not self.args.allow_quicktest_fail:
+                    unknown_failures, overridden_failures = classify_quicktest_failed_lines(
+                        quicktest_text,
+                        hardware=self.hardware,
+                    )
+                    if unknown_failures or overridden_failures == 0:
+                        detail = "; ".join(unknown_failures[:4]) or "nonzero exit without a recognized policy exception"
+                        self.failures.append(f"legacy quicktest: {detail}")
+                    else:
+                        warning = (
+                            "LimeQuickTest returned nonzero only for policy-recognized HW7 "
+                            "VCTCXO/TX2 legacy-limit exceptions; DUT not failed"
+                        )
+                        self.warnings.append(warning)
+                        self.log(f"WARN {warning}")
+
+        self.run(
+            "post-test pico safe",
+            ["limejig", "safe"],
+            10,
+            expect="guarded_reset",
+        )
+
+        self.write_summary()
+        if self.failures:
+            for failure in self.failures:
+                self.log(f"FAIL {failure}")
+            return 1
+        self.log("PASS batch DUT smoke test")
+        return 0
+
+    def write_summary(self) -> None:
+        summary = {
+            "run_id": self.run_id,
+            "dut_id": self.args.dut_id or "",
+            "serial_guess": self.serial_guess,
+            "pico_test_info": self.pico_test_info,
+            "hardware": self.hardware,
+            "status": "fail" if self.failures else ("warn" if self.warnings else "pass"),
+            "failures": self.failures,
+            "warnings": self.warnings,
+            "run_dir": str(self.run_dir),
+            "rx_path": str(self.rx_path) if self.rx_path.exists() else "",
+            "rx_sha256": sha256_file(self.rx_path) if self.rx_path.exists() else "",
+            "rf_loopback_source": "LimeQuickTest" if self.rf_loopback else "",
+            "rf_loopback_legacy_status": rf_loopback_status(self.rf_loopback),
+            "rf_loopback_status": self.rf_loopback_policy.get("status", "missing"),
+            "rf_loopback_policy": self.rf_loopback_policy,
+            "rf_loopback": self.rf_loopback,
+            "vctcxo": self.vctcxo,
+            "commands": self.commands,
+        }
+        write_summary_json(
+            self.summary_path,
+            summary,
+            tool_name="limejig-batch-dut",
+        )
+        self.log(f"summary={self.summary_path}")
+
+
+def sanitize_label(text: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", text.strip())
+    return cleaned.strip("-") or "dut"
+
+
+def guess_serial(text: str) -> str:
+    patterns = [
+        r"serial[=:\s]+([A-Za-z0-9]+)",
+        r"Serial number[=:\s]+([A-Za-z0-9]+)",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if match:
+            return match.group(1)
+    return ""
+
+
+def parse_quicktest_rf_loopback(text: str) -> list[dict[str, Any]]:
+    path_re = re.compile(r"Run Tests\s*\((?P<path>[^)]+)\)", flags=re.IGNORECASE)
+    ch_result_re = re.compile(
+        r"CH(?P<channel>\d+).*?"
+        r"SXR=\s*(?P<rx_mhz>[-+]?[0-9]*\.?[0-9]+)\s*MHz,\s*"
+        r"SXT=\s*(?P<tx_mhz>[-+]?[0-9]*\.?[0-9]+)\s*MHz.*?"
+        r"Result:\(\s*(?P<dbfs>[-+]?[0-9]*\.?[0-9]+)\s*dBFS,\s*"
+        r"(?P<freq_mhz>[-+]?[0-9]*\.?[0-9]+)\s*MHz\s*\)\s*-\s*"
+        r"(?P<result>PASSED|FAILED)",
+        flags=re.IGNORECASE,
+    )
+    compact_result_re = re.compile(
+        r"(?P<path>TX_\d+\s*->\s*LNA_[A-Za-z0-9_]+):\s*"
+        r"(?P<dbfs>[-+]?[0-9]*\.?[0-9]+)\s*dBFS\s+at\s+"
+        r"(?P<freq_mhz>[-+]?[0-9]*\.?[0-9]+)\s*MHz,\s*"
+        r"(?P<result>PASSED|FAILED)",
+        flags=re.IGNORECASE,
+    )
+
+    entries: list[dict[str, Any]] = []
+    current_path = ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        path_match = path_re.search(line)
+        if path_match:
+            current_path = path_match.group("path").strip()
+            continue
+
+        compact_match = compact_result_re.search(line)
+        if compact_match:
+            result = compact_match.group("result").upper()
+            entries.append(
+                {
+                    "path": " ".join(compact_match.group("path").split()),
+                    "channel": "",
+                    "rx_mhz": "",
+                    "tx_mhz": "",
+                    "dbfs": float(compact_match.group("dbfs")),
+                    "freq_mhz": float(compact_match.group("freq_mhz")),
+                    "result": result,
+                    "passed": result == "PASSED",
+                }
+            )
+            continue
+
+        ch_match = ch_result_re.search(line)
+        if ch_match:
+            result = ch_match.group("result").upper()
+            entries.append(
+                {
+                    "path": current_path,
+                    "channel": int(ch_match.group("channel")),
+                    "rx_mhz": float(ch_match.group("rx_mhz")),
+                    "tx_mhz": float(ch_match.group("tx_mhz")),
+                    "dbfs": float(ch_match.group("dbfs")),
+                    "freq_mhz": float(ch_match.group("freq_mhz")),
+                    "result": result,
+                    "passed": result == "PASSED",
+                }
+            )
+    return entries
+
+
+def parse_hardware(text: str) -> int | None:
+    for pattern in (
+        r"Hardware version\s*:\s*(\d+)",
+        r"\bHW=(\d+)\b",
+        r"\bhardware\s+(\d+)\b",
+    ):
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _entry_path_matches(entry: dict[str, Any], tx: str, lna: str) -> bool:
+    path = str(entry.get("path") or "").upper().replace(" ", "")
+    return tx.upper() in path and lna.upper() in path
+
+
+def _entry_policy_status(
+    entry: dict[str, Any],
+    *,
+    hardware: int,
+    policy_path: str,
+) -> tuple[str, str]:
+    hardware_item = HARDWARE_POLICY.get(str(hardware))
+    if not isinstance(hardware_item, dict):
+        return "missing", f"no acceptance policy for HW{hardware}"
+    window = hardware_item["rf_loopback"][policy_path]
+    minimum = float(window["min"])
+    maximum = float(window["max"])
+    amplitude = entry.get("dbfs")
+    frequency = entry.get("freq_mhz")
+    if not isinstance(amplitude, int | float) or not isinstance(frequency, int | float):
+        return "missing", "amplitude or tone is missing"
+    tone_error = abs(float(frequency) - EXPECTED_TONE_MHZ)
+    if tone_error > TONE_TOLERANCE_MHZ:
+        return "fail", (
+            f"tone {float(frequency):.3f} MHz is outside "
+            f"{EXPECTED_TONE_MHZ:.3f} +/- {TONE_TOLERANCE_MHZ:.3f} MHz"
+        )
+    if not minimum <= float(amplitude) <= maximum:
+        return "fail", (
+            f"amplitude {float(amplitude):.1f} dBFS is outside "
+            f"{minimum:g}..{maximum:g} dBFS"
+        )
+    return "pass", ""
+
+
+def classify_rf_loopback(
+    entries: list[dict[str, Any]],
+    *,
+    hardware: int | None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "status": "missing",
+        "hardware": hardware,
+        "policy_id": POLICY_REFERENCE["policy_id"],
+        "policy_version": POLICY_REFERENCE["policy_version"],
+        "policy_sha256": POLICY_REFERENCE["sha256"],
+        "expected_tone_mhz": EXPECTED_TONE_MHZ,
+        "tone_tolerance_mhz": TONE_TOLERANCE_MHZ,
+        "reason": "",
+    }
+    if hardware is None or str(hardware) not in HARDWARE_POLICY:
+        result["reason"] = "DUT hardware version is missing or unsupported"
+        return result
+
+    expected_paths = (
+        ("TX_2", "LNA_W", "tx2_lnaw_dbfs"),
+        ("TX_1", "LNA_H", "tx1_lnah_dbfs"),
+    )
+    missing_paths: list[str] = []
+    failed_paths: list[str] = []
+    for tx, lna, policy_path in expected_paths:
+        matches = [entry for entry in entries if _entry_path_matches(entry, tx, lna)]
+        if not matches:
+            missing_paths.append(f"{tx}->{lna}")
+            continue
+        for entry in matches:
+            entry["legacy_passed"] = bool(entry.get("passed"))
+            status, reason = _entry_policy_status(
+                entry,
+                hardware=hardware,
+                policy_path=policy_path,
+            )
+            entry["policy_status"] = status
+            entry["policy_passed"] = status == "pass"
+            entry["policy_reason"] = reason
+            if status != "pass":
+                failed_paths.append(f"{tx}->{lna}: {reason}")
+
+    if missing_paths:
+        result["status"] = "missing"
+        result["reason"] = "missing RF paths: " + ", ".join(missing_paths)
+    elif failed_paths:
+        result["status"] = "fail"
+        result["reason"] = "; ".join(failed_paths)
+    else:
+        result["status"] = "pass"
+    return result
+
+
+def classify_vctcxo(text: str, *, hardware: int | None) -> dict[str, Any]:
+    match = re.search(
+        r"VCTCXO\s+test.*?Results\s*:\s*(?P<minimum>\d+)\s*\(min\);\s*"
+        r"(?P<maximum>\d+)\s*\(max\)\s*-\s*(?P<status>PASSED|FAILED)",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if match is None:
+        return {"status": "missing", "hardware": hardware}
+    legacy_status = "pass" if match.group("status").upper() == "PASSED" else "fail"
+    classification = "fail"
+    reason = ""
+    hardware_item = HARDWARE_POLICY.get(str(hardware)) if hardware is not None else None
+    if isinstance(hardware_item, dict):
+        vctcxo_policy = hardware_item["vctcxo"]
+        classification = str(vctcxo_policy["legacy_failure_classification"])
+        reason = str(vctcxo_policy.get("reason") or "")
+    status = (
+        "bom_exception"
+        if legacy_status == "fail" and classification == "bom_exception"
+        else legacy_status
+    )
+    return {
+        "status": status,
+        "legacy_status": legacy_status,
+        "hardware": hardware,
+        "minimum_count": int(match.group("minimum")),
+        "maximum_count": int(match.group("maximum")),
+        "reason": reason if status == "bom_exception" else "",
+    }
+
+
+def classify_quicktest_failed_lines(
+    text: str,
+    *,
+    hardware: int | None,
+) -> tuple[list[str], int]:
+    """Separate known HW7 legacy-limit failures from unclassified failures."""
+
+    unknown: list[str] = []
+    overridden = 0
+    current_section = ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if re.search(r"VCTCXO\s+test", line, flags=re.IGNORECASE):
+            current_section = "vctcxo"
+        path_match = re.search(r"Run Tests\s*\((?P<path>[^)]+)\)", line, flags=re.IGNORECASE)
+        if path_match:
+            current_section = " ".join(path_match.group("path").split())
+        if "FAILED" not in line.upper():
+            continue
+
+        # LimeQuickTest repeats leaf failures as section and final summaries.
+        # Keep the leaf classification authoritative: an unrecognized leaf or
+        # a nonzero exit with no recognized override still fails below.
+        normalized = " ".join(line.split()).upper()
+        if normalized in {
+            "FAILED",
+            "->CLOCK NETWORK TEST FAILED",
+            "->RF LOOPBACK TEST FAILED",
+            "=> BOARD TESTS FAILED <=",
+        }:
+            continue
+
+        if current_section == "vctcxo":
+            vctcxo = classify_vctcxo("->VCTCXO test\n" + line, hardware=hardware)
+            if vctcxo.get("status") == "bom_exception":
+                overridden += 1
+                continue
+
+        parsed = parse_quicktest_rf_loopback(
+            (f"->Run Tests ({current_section}):\n" if current_section else "") + line
+        )
+        if parsed and hardware is not None:
+            entry = parsed[0]
+            if _entry_path_matches(entry, "TX_2", "LNA_W"):
+                status, _ = _entry_policy_status(
+                    entry,
+                    hardware=hardware,
+                    policy_path="tx2_lnaw_dbfs",
+                )
+                if status == "pass":
+                    overridden += 1
+                    continue
+
+        unknown.append(line[:240])
+    return unknown, overridden
+
+
+def rf_loopback_status(entries: list[dict[str, Any]]) -> str:
+    if not entries:
+        return "missing"
+    return "pass" if all(entry.get("passed") is True for entry in entries) else "fail"
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def run_self_test() -> None:
+    assert parse_hardware("\tHardware version\t\t: 7\n") == 7
+    assert parse_hardware("module=FT601, HW=7, GW=2.2") == 7
+    hw7_legacy_failure = """
+Hardware version: 7
+->VCTCXO test
+  Results : 6710879 (min); 6710896 (max) - FAILED
+  FAILED
+->Clock Network Test FAILED
+->Run Tests (TX_2 -> LNA_W):
+  CH0 (SXR=1000.0MHz, SXT=1005.0MHz): Result:(-32.2 dBFS, 5.00 MHz) - FAILED
+->Run Tests (TX_1 -> LNA_H):
+  CH0 (SXR=2100.0MHz, SXT=2105.0MHz): Result:(-26.0 dBFS, 5.00 MHz) - PASSED
+->RF Loopback Test FAILED
+=> Board tests FAILED <=
+"""
+    entries = parse_quicktest_rf_loopback(hw7_legacy_failure)
+    policy = classify_rf_loopback(entries, hardware=7)
+    vctcxo = classify_vctcxo(hw7_legacy_failure, hardware=7)
+    unknown, overridden = classify_quicktest_failed_lines(
+        hw7_legacy_failure,
+        hardware=7,
+    )
+    assert policy["status"] == "pass"
+    assert vctcxo["status"] == "bom_exception"
+    assert not unknown and overridden == 2
+    assert entries[0]["legacy_passed"] is False
+    assert entries[0]["policy_passed"] is True
+
+    severe = hw7_legacy_failure.replace("-32.2 dBFS", "-51.0 dBFS")
+    severe_entries = parse_quicktest_rf_loopback(severe)
+    assert classify_rf_loopback(severe_entries, hardware=7)["status"] == "fail"
+    severe_unknown, severe_overridden = classify_quicktest_failed_lines(
+        severe,
+        hardware=7,
+    )
+    assert severe_unknown and severe_overridden == 1
+
+    wrong_tone = hw7_legacy_failure.replace("5.00 MHz) - FAILED", "4.80 MHz) - FAILED", 1)
+    wrong_tone_entries = parse_quicktest_rf_loopback(wrong_tone)
+    assert classify_rf_loopback(wrong_tone_entries, hardware=7)["status"] == "fail"
+
+    assert classify_vctcxo(hw7_legacy_failure, hardware=5)["status"] == "fail"
+    print("limejig-batch-dut self-test ok")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Run a guarded LimeJig FT601/RF batch DUT smoke test."
+    )
+    parser.add_argument("--dut-id", help="operator label or serial for this DUT")
+    parser.add_argument(
+        "--output-dir",
+        default=os.environ.get("LIMEJIG_BATCH_LOG_DIR", "~/limejig-batch-logs"),
+        help="directory for per-DUT logs, default: %(default)s",
+    )
+    parser.add_argument("--samples", type=int, default=DEFAULT_SAMPLES)
+    parser.add_argument("--samplerate", type=int, default=10_000_000)
+    parser.add_argument("--rxlo", type=int, default=100_000_000)
+    parser.add_argument("--rxlpf", type=int, default=5_000_000)
+    parser.add_argument("--skip-legacy", action="store_true")
+    parser.add_argument("--skip-rx", action="store_true")
+    parser.add_argument("--quicktest", action="store_true")
+    parser.add_argument(
+        "--allow-quicktest-fail",
+        action="store_true",
+        help="record LimeQuickTest output but do not fail the batch run on its exit code",
+    )
+    parser.add_argument(
+        "--require-rf-loopback",
+        action="store_true",
+        help="require LimeQuickTest RF loopback paths to be present and passed",
+    )
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args()
+
+    if args.self_test:
+        run_self_test()
+        return 0
+
+    return BatchRun(args).run_all()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

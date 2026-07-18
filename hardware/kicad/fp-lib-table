@@ -1,0 +1,8 @@
+(fp_lib_table
+  (version 7)
+  (lib (name "MANUAL_CM5")(type "KiCad")(uri "${KIPRJMOD}/footprints/cm5.pretty")(options "")(descr "Manual project CM5 footprint staging skeleton"))
+  (lib (name "MANUAL_CONNECTORS")(type "KiCad")(uri "${KIPRJMOD}/footprints/connectors.pretty")(options "")(descr "Manual project connector footprint staging skeleton"))
+  (lib (name "MANUAL_PASSIVES")(type "KiCad")(uri "${KIPRJMOD}/footprints/passives.pretty")(options "")(descr "Manual project B200 Mini-derived R C L and ferrite bead footprints"))
+  (lib (name "MANUAL_GENERATED")(type "KiCad")(uri "${KIPRJMOD}/footprints/generated.pretty")(options "")(descr "Manual project generated or pasted footprint staging skeleton"))
+  (lib (name "MANUAL_MECHANICAL")(type "KiCad")(uri "${KIPRJMOD}/footprints/mechanical.pretty")(options "")(descr "Manual project mechanical footprint staging skeleton"))
+)

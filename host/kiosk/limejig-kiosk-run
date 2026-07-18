@@ -1,0 +1,58 @@
+#!/usr/bin/env sh
+set -eu
+
+if [ -r /etc/default/limejig-kiosk ]; then
+    . /etc/default/limejig-kiosk
+fi
+
+: "${LIMEJIG_KIOSK_DISPLAY:=:0}"
+
+if [ "$(id -u)" -eq 0 ]; then
+    echo "start limejig-kiosk through systemd so the user session owns the VT" >&2
+    exit 1
+fi
+
+cleanup_done=0
+signal_received=0
+session_pid=""
+session_uid="$(id -u)"
+
+stop_session() {
+    if [ "${cleanup_done}" -eq 1 ]; then
+        return
+    fi
+    cleanup_done=1
+    limejig power-off-dut >/dev/null 2>&1 || true
+    limejig safe >/dev/null 2>&1 || true
+
+    # This is a dedicated appliance user. Terminate the X client and server
+    # explicitly so startx cannot keep systemd in stop-sigterm until timeout.
+    pkill -TERM -u "${session_uid}" -x limejig-gui >/dev/null 2>&1 || true
+    pkill -TERM -u "${session_uid}" -x openbox >/dev/null 2>&1 || true
+    pkill -TERM -u "${session_uid}" -x Xorg >/dev/null 2>&1 || true
+    if [ -n "${session_pid}" ]; then
+        kill -TERM "${session_pid}" >/dev/null 2>&1 || true
+    fi
+}
+
+on_signal() {
+    signal_received=1
+    stop_session
+}
+
+trap on_signal HUP INT TERM
+
+startx /usr/bin/limejig-kiosk-session -- "${LIMEJIG_KIOSK_DISPLAY}" \
+    -nolisten tcp vt1 &
+session_pid="$!"
+
+set +e
+wait "${session_pid}"
+session_status="$?"
+set -e
+stop_session
+
+if [ "${signal_received}" -eq 1 ]; then
+    exit 0
+fi
+exit "${session_status}"

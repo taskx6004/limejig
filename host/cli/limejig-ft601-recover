@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+"""Recover FT601 EEPROM/config to the LimeSDR Mini profile."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import ctypes.util
+import hashlib
+import json
+import os
+import struct
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Iterable
+
+
+SOURCE_PYTHON_DIR = Path(__file__).resolve().parents[1] / "python"
+if SOURCE_PYTHON_DIR.is_dir():
+    sys.path.insert(0, str(SOURCE_PYTHON_DIR))
+
+from limejig_runtime.records import atomic_write_json, write_summary_json
+
+
+CFG_SIZE = 152
+FT_OK = 0
+FT_OPEN_BY_INDEX = 0x00000010
+STOCK_FT601_SHA256 = "34ea8e574f4686ad7b52a610c122878fd9bad1f540bedbb8b29f119419b8790c"
+INSTALLED_STOCK_CONFIG = Path("/usr/share/limejig/ft601/ft601_stock_config.bin")
+LOCAL_STOCK_CONFIG = Path(__file__).resolve().parents[2] / "packages/limejig/debian/local-config/ft601_stock_config.bin"
+FORBIDDEN_SERIALS = {"", "000000000001", "1D90F97D362C4C"}
+
+REQUIRED_PROFILE: dict[str, object] = {
+    "VendorID": 0x0403,
+    "ProductID": 0x601F,
+    "Manufacturer": "Lime Micro",
+    "Product": "LimeSDR Mini",
+    "bInterval": 9,
+    "PowerAttributes": 0x80,
+    "PowerConsumption": 450,
+    "FIFOClock": 0,
+    "FIFOMode": 1,
+    "ChannelConfig": 1,
+    "OptionalFeatureSupport": 0x0002,
+    "BatteryChargingGPIOConfig": 0,
+    "MSIO_Control": 0x00010800,
+    "GPIO_Control": 0x00000000,
+}
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def default_serial() -> str:
+    return time.strftime("CT%y%m%d%H%M%S", time.gmtime())
+
+
+def decode_string_descriptors(raw: bytes) -> list[str]:
+    strings: list[str] = []
+    offset = 0
+    for _ in range(3):
+        if offset + 2 > len(raw):
+            break
+        length = raw[offset]
+        desc_type = raw[offset + 1]
+        if length < 2 or offset + length > len(raw) or desc_type != 3:
+            break
+        strings.append(raw[offset + 2 : offset + length].decode("utf-16-le", errors="replace"))
+        offset += length
+    return strings
+
+
+def encode_string_descriptor(text: str) -> bytes:
+    encoded = text.encode("utf-16-le")
+    return bytes([len(encoded) + 2, 3]) + encoded
+
+
+def pack_string_descriptors(manufacturer: str, product: str, serial: str) -> bytes:
+    descriptors = encode_string_descriptor(manufacturer)
+    descriptors += encode_string_descriptor(product)
+    descriptors += encode_string_descriptor(serial)
+    if len(descriptors) > 128:
+        raise ValueError(f"FT601 USB string descriptors too long: {len(descriptors)} > 128")
+    return descriptors + bytes(128 - len(descriptors))
+
+
+def config_summary(data: bytes) -> dict[str, object]:
+    if len(data) != CFG_SIZE:
+        return {"valid": False, "size": len(data)}
+    vendor_id, product_id = struct.unpack_from("<HH", data, 0)
+    strings = decode_string_descriptors(data[4:132])
+    return {
+        "valid": True,
+        "size": len(data),
+        "sha256": sha256_bytes(data),
+        "VendorID": vendor_id,
+        "ProductID": product_id,
+        "Manufacturer": strings[0] if len(strings) > 0 else "",
+        "Product": strings[1] if len(strings) > 1 else "",
+        "SerialNumber": strings[2] if len(strings) > 2 else "",
+        "bInterval": data[0x84],
+        "PowerAttributes": data[0x85],
+        "PowerConsumption": struct.unpack_from("<H", data, 0x86)[0],
+        "FIFOClock": data[0x89],
+        "FIFOMode": data[0x8A],
+        "ChannelConfig": data[0x8B],
+        "OptionalFeatureSupport": struct.unpack_from("<H", data, 0x8C)[0],
+        "BatteryChargingGPIOConfig": data[0x8E],
+        "FlashEEPROMDetection": data[0x8F],
+        "MSIO_Control": struct.unpack_from("<I", data, 0x90)[0],
+        "GPIO_Control": struct.unpack_from("<I", data, 0x94)[0],
+    }
+
+
+def format_config(config: dict[str, object]) -> dict[str, object]:
+    formatted = dict(config)
+    for key in ("VendorID", "ProductID", "OptionalFeatureSupport"):
+        if isinstance(formatted.get(key), int):
+            formatted[key] = f"0x{formatted[key]:04X}"
+    for key in ("MSIO_Control", "GPIO_Control"):
+        if isinstance(formatted.get(key), int):
+            formatted[key] = f"0x{formatted[key]:08X}"
+    if isinstance(formatted.get("FlashEEPROMDetection"), int):
+        formatted["FlashEEPROMDetection"] = f"0x{formatted['FlashEEPROMDetection']:02X}"
+    return formatted
+
+
+def build_lime_config(stock: bytes, serial: str) -> bytes:
+    data = bytearray(stock)
+    strings = pack_string_descriptors("Lime Micro", "LimeSDR Mini", serial)
+    data[4:132] = strings
+    return bytes(data)
+
+
+def profile_mismatches(config: dict[str, object], serial: str | None = None) -> list[str]:
+    mismatches: list[str] = []
+    for key, expected in REQUIRED_PROFILE.items():
+        if config.get(key) != expected:
+            mismatches.append(f"{key}: expected {expected!r}, got {config.get(key)!r}")
+    actual_serial = str(config.get("SerialNumber", ""))
+    if serial is not None and actual_serial != serial:
+        mismatches.append(f"SerialNumber: expected {serial!r}, got {actual_serial!r}")
+    if actual_serial in FORBIDDEN_SERIALS:
+        mismatches.append(f"SerialNumber: forbidden generic/donor serial {actual_serial!r}")
+    return mismatches
+
+
+def classify_config(config: dict[str, object]) -> tuple[str, str, list[str]]:
+    manufacturer = str(config.get("Manufacturer", ""))
+    product = str(config.get("Product", ""))
+    serial = str(config.get("SerialNumber", ""))
+    generic = (
+        manufacturer == "FTDI"
+        or product == "FTDI SuperSpeed-FIFO Bridge"
+        or config.get("FIFOMode") == 0
+        or config.get("ChannelConfig") == 2
+        or config.get("OptionalFeatureSupport") == 0
+    )
+    if generic:
+        return "blocked", "generic_ft601_needs_lime_profile", []
+    mismatches = profile_mismatches(config)
+    if serial not in FORBIDDEN_SERIALS and not mismatches:
+        return "pass", "already_lime_configured", []
+    return "fail", "ft601_lime_profile_incomplete", mismatches
+
+
+def existing_profile_serial(config: dict[str, object], proposed_serial: str) -> str:
+    """Report the programmed serial when no FT601 write will be performed."""
+
+    programmed_serial = str(config.get("SerialNumber", "")).strip()
+    return programmed_serial or proposed_serial
+
+
+class D3xx:
+    def __init__(self, extra_paths: Iterable[str] = ()) -> None:
+        paths = list(extra_paths)
+        env_path = os.environ.get("LIMEJIG_FTD3XX_LIB", "")
+        if env_path:
+            paths.append(env_path)
+        paths.extend(
+            [
+                "/usr/lib/limejig/ftd3xx/libftd3xx.so",
+                "/usr/lib/limejig/ftd3xx/libftd3xx-aarch64.so.1.0.14",
+                "/usr/local/lib/libftd3xx.so",
+                "/usr/local/lib/libftd3xx.so.1.0.5",
+                "libftd3xx.so",
+            ]
+        )
+        found = ctypes.util.find_library("ftd3xx")
+        if found:
+            paths.append(found)
+
+        errors: list[str] = []
+        self.path = ""
+        self.lib = None
+        for path in paths:
+            try:
+                self.lib = ctypes.CDLL(path)
+                self.path = path
+                break
+            except OSError as exc:
+                errors.append(f"{path}: {exc}")
+        if self.lib is None:
+            raise RuntimeError("libftd3xx not loadable; tried " + "; ".join(errors))
+
+        self.lib.FT_Create.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_void_p)]
+        self.lib.FT_Create.restype = ctypes.c_ulong
+        self.lib.FT_Close.argtypes = [ctypes.c_void_p]
+        self.lib.FT_Close.restype = ctypes.c_ulong
+        self.lib.FT_GetChipConfiguration.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.lib.FT_GetChipConfiguration.restype = ctypes.c_ulong
+        self.lib.FT_SetChipConfiguration.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.lib.FT_SetChipConfiguration.restype = ctypes.c_ulong
+
+    def open(self) -> ctypes.c_void_p:
+        handle = ctypes.c_void_p()
+        status = self.lib.FT_Create(ctypes.c_void_p(0), ctypes.c_ulong(FT_OPEN_BY_INDEX), ctypes.byref(handle))
+        if status != FT_OK:
+            raise RuntimeError(f"FT_Create failed with status {status}")
+        return handle
+
+    def close(self, handle: ctypes.c_void_p) -> None:
+        if handle:
+            self.lib.FT_Close(handle)
+
+    def read_config(self) -> bytes:
+        handle = self.open()
+        try:
+            buffer = (ctypes.c_ubyte * CFG_SIZE)()
+            status = self.lib.FT_GetChipConfiguration(handle, ctypes.byref(buffer))
+            if status != FT_OK:
+                raise RuntimeError(f"FT_GetChipConfiguration failed with status {status}")
+            return bytes(buffer)
+        finally:
+            self.close(handle)
+
+    def write_config(self, data: bytes) -> None:
+        if len(data) != CFG_SIZE:
+            raise ValueError(f"FT601 config must be {CFG_SIZE} bytes, got {len(data)}")
+        handle = self.open()
+        try:
+            buffer = (ctypes.c_ubyte * CFG_SIZE).from_buffer_copy(data)
+            status = self.lib.FT_SetChipConfiguration(handle, ctypes.byref(buffer))
+            if status != FT_OK:
+                raise RuntimeError(f"FT_SetChipConfiguration failed with status {status}")
+        finally:
+            self.close(handle)
+
+
+def stock_config_path(args: argparse.Namespace) -> Path:
+    if args.stock_config:
+        return Path(args.stock_config)
+    if INSTALLED_STOCK_CONFIG.exists():
+        return INSTALLED_STOCK_CONFIG
+    return LOCAL_STOCK_CONFIG
+
+
+def write_json(path: Path, payload: dict[str, object]) -> None:
+    if path.name == "summary.json":
+        write_summary_json(
+            path,
+            payload,
+            tool_name="limejig-ft601-recover",
+            sort_keys=True,
+        )
+    else:
+        atomic_write_json(path, payload, sort_keys=True)
+
+
+def read_config_after_reenumeration(
+    d3xx: D3xx,
+    *,
+    delay_seconds: float,
+    timeout_seconds: float,
+    poll_interval_seconds: float = 0.25,
+) -> tuple[bytes | None, str]:
+    """Reopen FT601 after its USB-only restart and return bounded readback."""
+
+    time.sleep(max(0.0, delay_seconds))
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    readback_error = ""
+    while True:
+        try:
+            return d3xx.read_config(), readback_error
+        except Exception as exc:
+            readback_error = str(exc)
+            if time.monotonic() >= deadline:
+                return None, readback_error
+            time.sleep(max(0.0, poll_interval_seconds))
+
+
+def run_recovery(args: argparse.Namespace) -> int:
+    serial = args.serial or default_serial()
+    out_root = Path(args.output_dir).expanduser()
+    run_dir = out_root / f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-ft601-recover-{args.dut_id or serial}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    stock_path = stock_config_path(args)
+    stock = stock_path.read_bytes()
+    stock_sha = sha256_bytes(stock)
+    result: dict[str, object] = {
+        "run_dir": str(run_dir),
+        "stock_config": str(stock_path),
+        "stock_config_sha256": stock_sha,
+        "serial": serial,
+        "execute": args.execute,
+    }
+    if len(stock) != CFG_SIZE or stock_sha != STOCK_FT601_SHA256:
+        result.update(
+            {
+                "status": "fail",
+                "result": "stock_config_invalid",
+                "reason": f"expected {CFG_SIZE} bytes and SHA256 {STOCK_FT601_SHA256}",
+            }
+        )
+        write_json(run_dir / "summary.json", result)
+        print_result(result)
+        return 1
+
+    d3xx = D3xx()
+    result["d3xx_library"] = d3xx.path
+    before = d3xx.read_config()
+    (run_dir / "ft601-before.bin").write_bytes(before)
+    before_config = config_summary(before)
+    write_json(run_dir / "ft601-before.json", format_config(before_config))
+    status, state, mismatches = classify_config(before_config)
+    result["before"] = format_config(before_config)
+    result["before_state"] = state
+    result["before_mismatches"] = mismatches
+
+    if status == "pass" and not args.force:
+        result["serial"] = existing_profile_serial(before_config, serial)
+        result.update({"status": "pass", "result": "already_lime_configured"})
+        write_json(run_dir / "summary.json", result)
+        print_result(result)
+        return 0
+
+    if status == "fail" and not args.force:
+        result.update(
+            {
+                "status": "fail",
+                "result": "ft601_profile_manual_review_required",
+                "reason": "FT601 is not generic and not fully Lime configured; use --force only after review.",
+            }
+        )
+        write_json(run_dir / "summary.json", result)
+        print_result(result)
+        return 1
+
+    planned = build_lime_config(stock, serial)
+    (run_dir / "ft601-planned.bin").write_bytes(planned)
+    planned_config = config_summary(planned)
+    write_json(run_dir / "ft601-planned.json", format_config(planned_config))
+    result["planned"] = format_config(planned_config)
+
+    if not args.execute:
+        result.update(
+            {
+                "status": "blocked",
+                "result": "dry_run_ready",
+                "reason": "rerun with --execute --i-accept-persistent-ft601-write to write FT601 EEPROM/config",
+            }
+        )
+        write_json(run_dir / "summary.json", result)
+        print_result(result)
+        return 2
+
+    if not args.i_accept_persistent_ft601_write:
+        result.update(
+            {
+                "status": "blocked",
+                "result": "missing_persistent_write_acceptance",
+                "reason": "--i-accept-persistent-ft601-write is required with --execute",
+            }
+        )
+        write_json(run_dir / "summary.json", result)
+        print_result(result)
+        return 2
+
+    d3xx.write_config(planned)
+    result["write"] = "completed"
+    # FT_SetChipConfiguration restarts the FT601 USB function. It does not
+    # require the DUT 5 V rail to be cycled. Wait for bounded re-enumeration,
+    # reopen D3XX, and make byte-level readback the activation proof.
+    after, readback_error = read_config_after_reenumeration(
+        d3xx,
+        delay_seconds=args.reenum_delay_seconds,
+        timeout_seconds=args.reenum_timeout_seconds,
+    )
+
+    result["power_cycle_required"] = False
+    if after is None:
+        result["status"] = "fail"
+        result["result"] = "ft601_write_completed_usb_reenumeration_failed"
+        result["usb_reenumeration_verified"] = False
+        result["readback_error"] = readback_error
+        write_json(run_dir / "summary.json", result)
+        print_result(result)
+        return 1
+
+    (run_dir / "ft601-after.bin").write_bytes(after)
+    after_config = config_summary(after)
+    write_json(run_dir / "ft601-after.json", format_config(after_config))
+    result["after"] = format_config(after_config)
+    mismatches = profile_mismatches(after_config, serial)
+    result["after_mismatches"] = mismatches
+    result["usb_reenumeration_verified"] = True
+    result["status"] = "pass" if not mismatches else "fail"
+    result["result"] = (
+        "ft601_lime_profile_written_reenumerated"
+        if not mismatches
+        else "ft601_write_completed_readback_mismatch"
+    )
+    write_json(run_dir / "summary.json", result)
+    print_result(result)
+    return 0 if result["status"] == "pass" else 1
+
+
+def print_result(result: dict[str, object]) -> None:
+    print(f"run_dir={result.get('run_dir', '')}")
+    print(f"status={result.get('status', '')}")
+    print(f"result={result.get('result', '')}")
+    print(f"serial={result.get('serial', '')}")
+    print(f"power_cycle_required={str(result.get('power_cycle_required', False)).lower()}")
+    print(f"summary={Path(str(result.get('run_dir'))) / 'summary.json'}")
+
+
+def self_test() -> int:
+    stock_path = INSTALLED_STOCK_CONFIG if INSTALLED_STOCK_CONFIG.exists() else LOCAL_STOCK_CONFIG
+    stock = stock_path.read_bytes()
+    serial = "SAMPLE00000001"
+    planned = build_lime_config(stock, serial)
+    config = config_summary(planned)
+    mismatches = profile_mismatches(config, serial)
+    if sha256_bytes(stock) != STOCK_FT601_SHA256:
+        print("limejig-ft601-recover self-test failed: stock SHA mismatch", file=sys.stderr)
+        return 1
+    if mismatches:
+        print(f"limejig-ft601-recover self-test failed: {mismatches}", file=sys.stderr)
+        return 1
+    if existing_profile_serial(config, "SAMPLE00000002") != serial:
+        print("limejig-ft601-recover self-test failed: existing serial reporting", file=sys.stderr)
+        return 1
+
+    class FakeRestartingD3xx:
+        def __init__(self, payload: bytes, failures: int) -> None:
+            self.payload = payload
+            self.failures = failures
+            self.attempts = 0
+
+        def read_config(self) -> bytes:
+            self.attempts += 1
+            if self.attempts <= self.failures:
+                raise RuntimeError("FT601 temporarily detached")
+            return self.payload
+
+    restarting = FakeRestartingD3xx(planned, failures=2)
+    readback, _ = read_config_after_reenumeration(
+        restarting,  # type: ignore[arg-type]
+        delay_seconds=0,
+        timeout_seconds=1,
+        poll_interval_seconds=0,
+    )
+    unavailable = FakeRestartingD3xx(planned, failures=100)
+    missing, error = read_config_after_reenumeration(
+        unavailable,  # type: ignore[arg-type]
+        delay_seconds=0,
+        timeout_seconds=0,
+        poll_interval_seconds=0,
+    )
+    if readback != planned or restarting.attempts != 3 or missing is not None or not error:
+        print("limejig-ft601-recover self-test failed: USB restart retry", file=sys.stderr)
+        return 1
+    print("limejig-ft601-recover self-test ok; USB-only restart readback is bounded")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Recover FT601 config to LimeSDR Mini profile")
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--execute", action="store_true", help="perform the persistent FT601 write")
+    parser.add_argument(
+        "--i-accept-persistent-ft601-write",
+        action="store_true",
+        help="required with --execute because this writes FT601 EEPROM/config",
+    )
+    parser.add_argument("--serial", help="serial to write; defaults to CT timestamp")
+    parser.add_argument("--dut-id", default="gui-panel")
+    parser.add_argument("--output-dir", default="~/limejig-batch-logs")
+    parser.add_argument("--stock-config", help="override stock FT601 config path")
+    parser.add_argument("--force", action="store_true", help="write even if current FT601 profile is not generic")
+    parser.add_argument("--reenum-delay-seconds", type=float, default=2.0)
+    parser.add_argument("--reenum-timeout-seconds", type=float, default=5.0)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.self_test:
+        return self_test()
+    try:
+        return run_recovery(args)
+    except Exception as exc:
+        print(f"status=fail")
+        print(f"result=ft601_recovery_failed")
+        print(f"reason={exc}")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

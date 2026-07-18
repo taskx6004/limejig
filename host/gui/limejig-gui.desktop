@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=LimeSDR Mini V2 Test
+Comment=LimeSDR Mini V2 factory test panel
+Exec=limejig-gui
+Terminal=false
+Categories=Utility;Electronics;

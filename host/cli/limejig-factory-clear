@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""Destructive LimeSDR Mini DUT factory-clear workflow."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import ctypes.util
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterable
+
+
+SOURCE_PYTHON_DIR = Path(__file__).resolve().parents[1] / "python"
+if SOURCE_PYTHON_DIR.is_dir():
+    sys.path.insert(0, str(SOURCE_PYTHON_DIR))
+
+from limejig_runtime.records import write_summary_json
+
+
+CFG_SIZE = 152
+FT_OK = 0
+FT_OPEN_BY_INDEX = 0x00000010
+PICO_UNIFIED_MARKER = "LIMEJ1 1.0"
+PICO_QSPI_PROTOCOL_MARKER = "LIMEQ1 0.2"
+SAFE_PICO_CAPABILITY = "guarded_reset"
+PICO_NATIVE_QSPI_METHOD = "rp2040-native"
+FT601_USB_ID = "0403:601f"
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def decode_string_descriptors(raw: bytes) -> list[str]:
+    strings: list[str] = []
+    offset = 0
+    for _ in range(3):
+        if offset + 2 > len(raw):
+            break
+        length = raw[offset]
+        desc_type = raw[offset + 1]
+        if length < 2 or offset + length > len(raw) or desc_type != 3:
+            break
+        strings.append(raw[offset + 2 : offset + length].decode("utf-16-le", errors="replace"))
+        offset += length
+    return strings
+
+
+def config_summary(data: bytes) -> dict[str, object]:
+    if len(data) != CFG_SIZE:
+        return {"size": len(data), "valid": False}
+    vendor_id, product_id = struct.unpack_from("<HH", data, 0)
+    strings = decode_string_descriptors(data[4:132])
+    return {
+        "size": len(data),
+        "valid": True,
+        "sha256": sha256_bytes(data),
+        "VendorID": f"0x{vendor_id:04X}",
+        "ProductID": f"0x{product_id:04X}",
+        "Manufacturer": strings[0] if len(strings) > 0 else "",
+        "Product": strings[1] if len(strings) > 1 else "",
+        "SerialNumber": strings[2] if len(strings) > 2 else "",
+        "bInterval": data[0x84],
+        "PowerAttributes": data[0x85],
+        "PowerConsumption": struct.unpack_from("<H", data, 0x86)[0],
+        "FIFOClock": data[0x89],
+        "FIFOMode": data[0x8A],
+        "ChannelConfig": data[0x8B],
+        "OptionalFeatureSupport": f"0x{struct.unpack_from('<H', data, 0x8C)[0]:04X}",
+        "FlashEEPROMDetection": f"0x{data[0x8F]:02X}",
+        "MSIO_Control": f"0x{struct.unpack_from('<I', data, 0x90)[0]:08X}",
+        "GPIO_Control": f"0x{struct.unpack_from('<I', data, 0x94)[0]:08X}",
+    }
+
+
+class D3xx:
+    def __init__(self, extra_paths: Iterable[str] = ()) -> None:
+        paths = list(extra_paths)
+        env_path = os.environ.get("LIMEJIG_FTD3XX_LIB", "")
+        if env_path:
+            paths.append(env_path)
+        paths.extend(
+            [
+                "/usr/lib/limejig/ftd3xx/libftd3xx.so",
+                "/usr/lib/limejig/ftd3xx/libftd3xx-aarch64.so.1.0.14",
+                "/usr/local/lib/libftd3xx.so",
+                "/usr/local/lib/libftd3xx.so.1.0.5",
+                "libftd3xx.so",
+            ]
+        )
+        found = ctypes.util.find_library("ftd3xx")
+        if found:
+            paths.append(found)
+
+        errors: list[str] = []
+        self.path = ""
+        self.lib = None
+        for path in paths:
+            try:
+                self.lib = ctypes.CDLL(path)
+                self.path = path
+                break
+            except OSError as exc:
+                errors.append(f"{path}: {exc}")
+        if self.lib is None:
+            raise RuntimeError("libftd3xx not loadable; tried " + "; ".join(errors))
+
+        self.lib.FT_Create.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_void_p)]
+        self.lib.FT_Create.restype = ctypes.c_ulong
+        self.lib.FT_Close.argtypes = [ctypes.c_void_p]
+        self.lib.FT_Close.restype = ctypes.c_ulong
+        self.lib.FT_GetChipConfiguration.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.lib.FT_GetChipConfiguration.restype = ctypes.c_ulong
+        self.lib.FT_SetChipConfiguration.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.lib.FT_SetChipConfiguration.restype = ctypes.c_ulong
+
+    def open(self) -> ctypes.c_void_p:
+        handle = ctypes.c_void_p()
+        status = self.lib.FT_Create(ctypes.c_void_p(0), ctypes.c_ulong(FT_OPEN_BY_INDEX), ctypes.byref(handle))
+        if status != FT_OK:
+            raise RuntimeError(f"FT_Create failed with status {status}")
+        return handle
+
+    def close(self, handle: ctypes.c_void_p) -> None:
+        if handle:
+            self.lib.FT_Close(handle)
+
+    def read_config(self) -> bytes:
+        handle = self.open()
+        try:
+            buffer = (ctypes.c_ubyte * CFG_SIZE)()
+            status = self.lib.FT_GetChipConfiguration(handle, ctypes.byref(buffer))
+            if status != FT_OK:
+                raise RuntimeError(f"FT_GetChipConfiguration failed with status {status}")
+            return bytes(buffer)
+        finally:
+            self.close(handle)
+
+    def reset_to_default(self) -> None:
+        handle = self.open()
+        try:
+            status = self.lib.FT_SetChipConfiguration(handle, None)
+            if status != FT_OK:
+                raise RuntimeError(f"FT_SetChipConfiguration(NULL) failed with status {status}")
+        finally:
+            self.close(handle)
+
+
+class FactoryClearRun:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        suffix = args.dut_id or "unknown-dut"
+        root = Path(args.output_dir).expanduser()
+        self.run_dir = root / f"{stamp}-factory-clear-{suffix}"
+        self.commands_dir = self.run_dir / "commands"
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.commands_dir.mkdir(parents=True, exist_ok=True)
+        self.log_path = self.run_dir / "factory-clear.log"
+        self.summary_path = self.run_dir / "summary.json"
+        self.commands: list[dict[str, object]] = []
+        self.warnings: list[str] = []
+        self.failures: list[str] = []
+        self.qspi_probe_ok = False
+        self.qspi_service_available = False
+        self.facts: dict[str, object] = {
+            "run_dir": str(self.run_dir),
+            "dut_id": args.dut_id,
+            "execute": args.execute,
+            "reset_ft601_default_requested": not args.no_reset_ft601_default,
+            "erase_qspi_requested": not args.no_erase_qspi,
+            "qspi_erase_method": args.qspi_erase_method,
+            "required_rp2040_marker": PICO_UNIFIED_MARKER,
+        }
+
+    def log(self, message: str) -> None:
+        line = f"{datetime.now().isoformat(timespec='seconds')} {message}"
+        print(line)
+        with self.log_path.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+
+    def command_name(self, argv: list[str]) -> str:
+        index = len(self.commands) + 1
+        stem = Path(argv[0]).name.replace("/", "_")
+        return f"{index:02d}-{stem}"
+
+    def run(
+        self,
+        argv: list[str],
+        *,
+        timeout: int = 60,
+        check: bool = False,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        name = self.command_name(argv)
+        self.log(f"$ {' '.join(argv)}")
+        proc = subprocess.run(
+            argv,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            env=env,
+        )
+        stdout_path = self.commands_dir / f"{name}.stdout"
+        stderr_path = self.commands_dir / f"{name}.stderr"
+        stdout_path.write_text(proc.stdout, encoding="utf-8", errors="replace")
+        stderr_path.write_text(proc.stderr, encoding="utf-8", errors="replace")
+        record = {
+            "argv": argv,
+            "returncode": proc.returncode,
+            "stdout": str(stdout_path),
+            "stderr": str(stderr_path),
+        }
+        self.commands.append(record)
+        self.log(f"exit={proc.returncode} stdout={stdout_path.name} stderr={stderr_path.name}")
+        if check and proc.returncode != 0:
+            self.failures.append(f"command failed: {' '.join(argv)}")
+        return proc
+
+    def require_tools(self, names: Iterable[str]) -> bool:
+        missing = [name for name in names if shutil.which(name) is None]
+        if missing:
+            self.failures.append("missing required command(s): " + ", ".join(missing))
+            return False
+        return True
+
+    def usb_id_visible(self, usb_id: str) -> bool:
+        if shutil.which("lsusb") is None:
+            return False
+        proc = subprocess.run(
+            ["lsusb"],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+        )
+        return proc.returncode == 0 and usb_id.lower() in proc.stdout.lower()
+
+    def wait_usb_id(self, usb_id: str, timeout_sec: float) -> bool:
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            if self.usb_id_visible(usb_id):
+                return True
+            time.sleep(0.5)
+        return self.usb_id_visible(usb_id)
+
+    def check_qspi_service(self) -> None:
+        qspi_info = self.run(["limejig", "qspi-info"], timeout=20)
+        qspi_status = self.run(["limejig", "qspi-status"], timeout=20)
+        qspi_text = qspi_info.stdout + qspi_info.stderr + qspi_status.stdout + qspi_status.stderr
+        self.facts["qspi_service_info"] = qspi_info.stdout.strip()
+        self.facts["qspi_service_status"] = qspi_status.stdout.strip()
+        self.qspi_service_available = (
+            qspi_info.returncode == 0
+            and qspi_status.returncode == 0
+            and PICO_QSPI_PROTOCOL_MARKER in qspi_text
+        )
+        if not self.qspi_service_available:
+            self.failures.append("unified RP2040 QSPI info/status preflight failed")
+
+    def pico_preflight(self) -> None:
+        if not self.require_tools(["limejig"]):
+            return
+        test_info = self.run(["limejig", "test-info"], timeout=20)
+        safe = self.run(["limejig", "safe"], timeout=20)
+        status = self.run(["limejig", "status"], timeout=20)
+        test_text = test_info.stdout + test_info.stderr
+        safe_text = safe.stdout + safe.stderr
+        status_text = status.stdout + status.stderr
+        self.facts["pico_test_info"] = test_text.strip()
+        self.facts["unified_marker_present"] = PICO_UNIFIED_MARKER in test_text
+        self.facts["safe_check_safe_caps"] = SAFE_PICO_CAPABILITY in safe_text
+        self.facts["safe_check_status_caps"] = SAFE_PICO_CAPABILITY in status_text
+        self.facts["dut_power_control_available"] = "dut_power_cycle" in status_text
+        if (
+            test_info.returncode != 0
+            or safe.returncode != 0
+            or status.returncode != 0
+            or PICO_UNIFIED_MARKER not in test_text
+            or SAFE_PICO_CAPABILITY not in safe_text
+            or SAFE_PICO_CAPABILITY not in status_text
+        ):
+            self.facts["unified_firmware_required"] = True
+            self.failures.append(
+                f"unified RP2040 firmware preflight failed; expected {PICO_UNIFIED_MARKER}"
+            )
+            return
+
+        self.facts["pico_profile"] = "unified"
+        if not self.args.no_erase_qspi:
+            self.check_qspi_service()
+
+    def capture_state(self, phase: str) -> None:
+        optional_commands = [
+            ["lsusb"],
+            ["lsusb", "-v", "-d", "0403:601f"],
+            ["vcgencmd", "get_throttled"],
+            ["limeDevice", "--full"],
+            ["LimeUtil", "--make=module=FT601"],
+            ["limeFLASH", "--list"],
+        ]
+        for argv in optional_commands:
+            if shutil.which(argv[0]) is None:
+                self.warnings.append(f"{phase}: skipped missing optional command: {argv[0]}")
+                continue
+            proc = self.run(argv, timeout=60)
+            self.facts[f"{phase}_{argv[0]}_returncode"] = proc.returncode
+
+    def arm_dut_power(self, stage: str, *, require_ft601: bool = False) -> bool:
+        fact_prefix = stage.replace("-", "_")
+        proc = self.run(
+            ["limejig", "power-on-dut", "--i-accept-dut-power-on"],
+            timeout=20,
+        )
+        combined = proc.stdout + proc.stderr
+        self.facts[f"{fact_prefix}_dut_power"] = combined.strip()
+        # The command may have changed GPIO9 even if its response is malformed;
+        # the workflow therefore always issues a final OFF command.
+        if proc.returncode != 0 or "power=on" not in combined or "fault=1" in combined:
+            self.failures.append(f"DUT 5 V could not be armed for {stage}")
+            return False
+
+        if self.args.power_settle > 0:
+            self.log(f"waiting {self.args.power_settle:.3f} s for DUT 5 V to settle before {stage}")
+            time.sleep(self.args.power_settle)
+
+        telemetry = self.run(["limejig", "ina-read"], timeout=20)
+        self.facts[f"{fact_prefix}_ina"] = (telemetry.stdout + telemetry.stderr).strip()
+
+        if require_ft601:
+            visible = self.wait_usb_id(FT601_USB_ID, self.args.ft601_wait)
+            self.facts[f"{fact_prefix}_ft601_visible"] = visible
+            if not visible:
+                self.failures.append(
+                    f"FT601 USB ID {FT601_USB_ID} did not appear after DUT 5 V was armed for {stage}"
+                )
+                return False
+        return True
+
+    def power_off_dut(self) -> None:
+        proc = self.run(["limejig", "power-off-dut"], timeout=20)
+        combined = proc.stdout + proc.stderr
+        self.facts["final_dut_power"] = combined.strip()
+        if proc.returncode != 0 or "power=off" not in combined:
+            self.failures.append("failed to return DUT 5 V to OFF")
+
+    def force_safe(self) -> None:
+        proc = self.run(["limejig", "safe"], timeout=20)
+        combined = proc.stdout + proc.stderr
+        self.facts["final_rp2040_safe"] = combined.strip()
+        if proc.returncode != 0 or SAFE_PICO_CAPABILITY not in combined:
+            self.failures.append("failed to force the RP2040/U11 safe state")
+
+    def read_ft601_config(self, label: str) -> bytes | None:
+        try:
+            d3xx = D3xx(self.args.ftd3xx_lib)
+            self.facts["ftd3xx_library"] = d3xx.path
+            data = d3xx.read_config()
+        except Exception as exc:  # noqa: BLE001 - external runtime failure must be preserved.
+            self.failures.append(f"FT601 D3XX config read failed: {exc}")
+            return None
+        path = self.run_dir / f"ft601-{label}.bin"
+        path.write_bytes(data)
+        self.facts[f"ft601_{label}_path"] = str(path)
+        self.facts[f"ft601_{label}"] = config_summary(data)
+        self.log(f"ft601_{label}_sha256={sha256_bytes(data)}")
+        return data
+
+    def reset_ft601_default(self) -> None:
+        if self.args.no_reset_ft601_default:
+            self.facts["ft601_default_reset"] = "not_requested"
+            return
+        self.read_ft601_config("before")
+        if self.failures:
+            return
+        if not self.args.execute:
+            self.facts["ft601_default_reset"] = "dry_run_ready"
+            return
+        if not self.args.i_accept_factory_clear:
+            self.failures.append("FT601 default reset requires --i-accept-factory-clear")
+            return
+        try:
+            d3xx = D3xx(self.args.ftd3xx_lib)
+            self.facts["ftd3xx_library"] = d3xx.path
+            d3xx.reset_to_default()
+        except Exception as exc:  # noqa: BLE001
+            self.failures.append(f"FT601 D3XX default reset failed: {exc}")
+            return
+        self.facts["ft601_default_reset"] = "completed_power_cycle_required"
+        self.facts["power_cycle_required"] = True
+        self.log("ft601_default_reset=completed_power_cycle_required")
+        time.sleep(self.args.reenumeration_wait)
+
+    def probe_jtag(self) -> bool:
+        if self.args.no_erase_qspi:
+            self.facts["jtag_probe"] = "not_requested"
+            return False
+        if not self.qspi_service_available:
+            self.facts["jtag_probe"] = "unified_qspi_service_not_available"
+            self.failures.append("unified RP2040 QSPI service is not available; refusing QSPI probe")
+            return False
+        proc = self.run(["limejig", "qspi-detect"], timeout=60)
+        combined = proc.stdout + proc.stderr
+        self.facts["qspi_native_detect_returncode"] = proc.returncode
+        self.facts["qspi_native_detect_output"] = combined.strip()
+        vtref_match = re.search(r"(?:^|\s)vt=(\d+)(?:\s|$)", combined)
+        vtref_mv = int(vtref_match.group(1)) if vtref_match else None
+        self.facts["qspi_vtref_mv"] = vtref_mv
+        if vtref_mv is not None and not 2800 <= vtref_mv <= 3600:
+            self.facts["qspi_vtref_missing"] = True
+            self.failures.append(
+                f"DUT VTREF is outside the guarded 2.8-3.6 V range ({vtref_mv} mV); "
+                "the JTAG translator remained disabled"
+            )
+            return False
+        detected = proc.returncode == 0 and "id=41112043" in combined
+        flash_visible = proc.returncode == 0 and "je=ef4018" in combined
+        self.facts["jtag_detected_lfe5"] = detected
+        self.facts["qspi_flash_visible"] = flash_visible
+        if not detected:
+            self.facts["qspi_erase_detect_failed"] = True
+            self.failures.append("RP2040-native QSPI detect did not read accepted ECP5 IDCODE")
+            return False
+        if not flash_visible:
+            self.facts["qspi_erase_detect_failed"] = True
+            self.failures.append("RP2040-native QSPI detect did not read expected W25Q128 JEDEC ID")
+            return False
+        self.qspi_probe_ok = True
+        return True
+
+    def erase_qspi(self) -> None:
+        if self.args.no_erase_qspi:
+            self.facts["qspi_erase"] = "not_requested"
+            return
+        if not self.args.execute:
+            self.facts["qspi_erase"] = "dry_run_ready"
+            return
+        if not self.args.i_accept_factory_clear:
+            self.failures.append("QSPI erase requires --i-accept-factory-clear")
+            return
+        if not self.qspi_probe_ok and not self.probe_jtag():
+            return
+        proc = self.run(
+            ["limejig", "qspi-erase", "--i-accept-qspi-erase"],
+            timeout=self.args.erase_timeout,
+        )
+        combined = proc.stdout + proc.stderr
+        self.facts["qspi_erase_returncode"] = proc.returncode
+        self.facts["qspi_erase_output"] = combined.strip()
+        if proc.returncode == 0 and "erase done" in combined:
+            self.facts["qspi_erase"] = "completed_power_cycle_required"
+            self.facts["power_cycle_required"] = True
+            return
+        if "blocked recovery" in combined:
+            self.facts["qspi_erase"] = "rp2040_native_recovery_missing"
+            self.facts["qspi_erase_recovery_missing"] = True
+            self.failures.append(
+                "RP2040-native QSPI erase command is present but destructive erase "
+                "is still recovery-gated; prove a recovery path before clearing QSPI."
+            )
+            return
+        if "blocked id=" in combined or "blocked je=" in combined:
+            self.facts["qspi_erase"] = "detect_failed"
+            self.facts["qspi_erase_detect_failed"] = True
+            self.failures.append(
+                "RP2040-native QSPI erase blocked because DUT FPGA/flash identity did not match"
+            )
+            return
+        if "blocked sr=" in combined:
+            self.facts["qspi_erase"] = "flash_protected"
+            self.facts["qspi_erase_protected"] = True
+            self.failures.append(
+                "RP2040-native QSPI erase blocked because flash status register is protected"
+            )
+            return
+        if "fail wel" in combined or "timeout" in combined or "verify=" in combined:
+            self.facts["qspi_erase"] = "erase_failed"
+            self.facts["qspi_erase_failed"] = True
+            self.failures.append("RP2040-native QSPI erase failed before verified blank flash")
+            return
+        self.facts["qspi_erase_failed"] = True
+        self.failures.append("RP2040-native QSPI erase command failed or did not report completion")
+
+    def finish(self) -> int:
+        status = "fail" if self.failures else "pass"
+        if status == "fail":
+            if self.facts.get("unified_firmware_required"):
+                state = "factory_clear_unified_firmware_required"
+            elif self.facts.get("qspi_vtref_missing"):
+                state = "factory_clear_qspi_vtref_missing"
+            elif self.facts.get("qspi_erase_recovery_missing"):
+                state = "factory_clear_qspi_recovery_missing"
+            elif self.facts.get("qspi_erase_detect_failed"):
+                state = "factory_clear_qspi_detect_failed"
+            elif self.facts.get("qspi_erase_protected"):
+                state = "factory_clear_qspi_protected"
+            elif self.facts.get("qspi_erase_failed"):
+                state = "factory_clear_qspi_erase_failed"
+            else:
+                state = "factory_clear_failed"
+        elif self.args.execute:
+            state = "factory_clear_completed_power_cycle_required"
+        else:
+            state = "factory_clear_dry_run_ready"
+        summary = {
+            "status": status,
+            "state": state,
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "facts": self.facts,
+            "warnings": self.warnings,
+            "failures": self.failures,
+            "commands": self.commands,
+        }
+        write_summary_json(
+            self.summary_path,
+            summary,
+            tool_name="limejig-factory-clear",
+            sort_keys=True,
+        )
+        self.log(f"summary={self.summary_path}")
+        self.log(f"status={status} state={state}")
+        return 1 if self.failures else 0
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Clear LimeSDR Mini factory setup by resetting FT601 chip configuration "
+            "to FTDI defaults and erasing DUT QSPI through unified LimeJig firmware."
+        )
+    )
+    parser.add_argument("--dut-id", default="", help="operator-visible DUT serial or batch label")
+    parser.add_argument(
+        "--output-dir",
+        default=os.path.expanduser("~/limejig-batch-logs"),
+        help="root directory for evidence logs",
+    )
+    parser.add_argument("--execute", action="store_true", help="perform destructive persistent writes")
+    parser.add_argument(
+        "--i-accept-factory-clear",
+        action="store_true",
+        help="required with --execute before resetting FT601 defaults or erasing QSPI",
+    )
+    parser.add_argument("--no-reset-ft601-default", action="store_true", help="do not reset FT601 config")
+    parser.add_argument("--no-erase-qspi", action="store_true", help="do not erase DUT QSPI flash")
+    parser.set_defaults(qspi_erase_method=PICO_NATIVE_QSPI_METHOD)
+    parser.add_argument(
+        "--ftd3xx-lib",
+        action="append",
+        default=[],
+        help="extra libftd3xx path to try before installed defaults",
+    )
+    parser.add_argument("--erase-timeout", type=int, default=300, help="QSPI erase timeout in seconds")
+    parser.add_argument(
+        "--power-settle",
+        type=float,
+        default=1.0,
+        help="seconds to wait after arming DUT 5 V before a destructive DUT operation",
+    )
+    parser.add_argument(
+        "--ft601-wait",
+        type=float,
+        default=12.0,
+        help="seconds to wait for FT601 enumeration after arming DUT 5 V",
+    )
+    parser.add_argument(
+        "--reenumeration-wait",
+        type=float,
+        default=2.0,
+        help="seconds to wait after FT601 default reset before post-state capture",
+    )
+    parser.add_argument("--self-test", action="store_true", help="validate parser/config helpers and exit")
+    return parser.parse_args(argv)
+
+
+def run_factory_clear_workflow(run: FactoryClearRun, args: argparse.Namespace) -> None:
+    try:
+        run.pico_preflight()
+        run.capture_state("before")
+        operation_requested = not args.no_erase_qspi or not args.no_reset_ft601_default
+        if not run.failures and args.execute and operation_requested:
+            run.arm_dut_power(
+                "factory_clear",
+                require_ft601=not args.no_reset_ft601_default,
+            )
+        if not run.failures and not args.no_erase_qspi and args.execute:
+            run.probe_jtag()
+        if not run.failures:
+            run.erase_qspi()
+        if not run.failures and not args.no_reset_ft601_default:
+            run.reset_ft601_default()
+        run.capture_state("after")
+    finally:
+        run.force_safe()
+        run.power_off_dut()
+
+
+def self_test() -> int:
+    sample = bytes.fromhex(
+        "03041f6016034c0069006d00650020004d006900630072006f001a034c0069006d00650053004400520020004d0069006e0069001e033100440039003000460039003700440033003600320043003400430000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000980c20100000101020000100008010000000000"
+    )
+    if len(sample) != CFG_SIZE:
+        print("sample size mismatch", file=sys.stderr)
+        return 1
+    summary = config_summary(sample)
+    if summary.get("Manufacturer") != "Lime Micro" or summary.get("Product") != "LimeSDR Mini":
+        print("sample decode failed", file=sys.stderr)
+        return 1
+
+    class SequenceRun:
+        def __init__(self, args: argparse.Namespace) -> None:
+            self.args = args
+            self.failures: list[str] = []
+            self.events: list[str] = []
+
+        def pico_preflight(self) -> None:
+            self.events.append("preflight")
+
+        def capture_state(self, phase: str) -> None:
+            self.events.append(f"capture:{phase}")
+
+        def arm_dut_power(self, stage: str, *, require_ft601: bool = False) -> bool:
+            self.events.append(f"arm:{stage}:ft601={int(require_ft601)}")
+            return True
+
+        def probe_jtag(self) -> bool:
+            self.events.append("probe_qspi")
+            return True
+
+        def erase_qspi(self) -> None:
+            self.events.append("erase_qspi")
+
+        def reset_ft601_default(self) -> None:
+            self.events.append("reset_ft601")
+
+        def force_safe(self) -> None:
+            self.events.append("force_safe")
+
+        def power_off_dut(self) -> None:
+            self.events.append("power_off")
+
+    ft_args = parse_args(["--execute", "--i-accept-factory-clear", "--no-erase-qspi"])
+    ft_run = SequenceRun(ft_args)
+    run_factory_clear_workflow(ft_run, ft_args)  # type: ignore[arg-type]
+    expected_ft = [
+        "preflight",
+        "capture:before",
+        "arm:factory_clear:ft601=1",
+        "erase_qspi",
+        "reset_ft601",
+        "capture:after",
+        "force_safe",
+        "power_off",
+    ]
+    if ft_run.events != expected_ft:
+        print(f"FT601-only power sequence failed: {ft_run.events}", file=sys.stderr)
+        return 1
+
+    qspi_args = parse_args(
+        ["--execute", "--i-accept-factory-clear", "--no-reset-ft601-default"]
+    )
+    qspi_run = SequenceRun(qspi_args)
+    run_factory_clear_workflow(qspi_run, qspi_args)  # type: ignore[arg-type]
+    expected_qspi = [
+        "preflight",
+        "capture:before",
+        "arm:factory_clear:ft601=0",
+        "probe_qspi",
+        "erase_qspi",
+        "capture:after",
+        "force_safe",
+        "power_off",
+    ]
+    if qspi_run.events != expected_qspi:
+        print(f"QSPI-only power sequence failed: {qspi_run.events}", file=sys.stderr)
+        return 1
+    print("limejig-factory-clear self-test ok")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    if args.self_test:
+        return self_test()
+    run = FactoryClearRun(args)
+    run.log("starting LimeSDR Mini DUT factory-clear workflow")
+    run_factory_clear_workflow(run, args)
+    return run.finish()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

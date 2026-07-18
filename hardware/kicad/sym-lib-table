@@ -1,0 +1,7 @@
+(sym_lib_table
+  (version 7)
+  (lib (name "manual_power")(type "KiCad")(uri "${KIPRJMOD}/symbols/manual_power.kicad_sym")(options "")(descr "Manual project-local power symbols only"))
+  (lib (name "manual_passives")(type "KiCad")(uri "${KIPRJMOD}/symbols/manual_passives.kicad_sym")(options "")(descr "Manual project-local R, C, L, and ferrite bead symbols aligned with staging"))
+  (lib (name "manual_connectors")(type "KiCad")(uri "${KIPRJMOD}/symbols/manual_connectors.kicad_sym")(options "")(descr "Manual project-local connector and fixture pogo symbols"))
+  (lib (name "manual_lcsc_parts")(type "KiCad")(uri "${KIPRJMOD}/symbols/manual_lcsc_parts.kicad_sym")(options "")(descr "Manual project-local clean LCSC part metadata symbols with project-relative datasheets and empty footprints"))
+)

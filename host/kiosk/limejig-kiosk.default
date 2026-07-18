@@ -1,0 +1,3 @@
+# LimeJig V0 kiosk defaults.
+
+LIMEJIG_KIOSK_DISPLAY=:0

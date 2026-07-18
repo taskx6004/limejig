@@ -1,0 +1,32 @@
+# Build and editor output
+build/
+build-*/
+*.pyc
+__pycache__/
+
+# KiCad transient data
+*.kicad_prl
+~*.lck
+*-backups/
+*.bak
+
+# Test output must remain local. Only reviewed synthetic fixtures belong under
+# examples/test-data/.
+*.log
+results/
+test-results/
+limejig-batch-logs/
+
+# Generated packages, firmware, images, archives, and captured evidence
+*.deb
+*.dsc
+*.changes
+*.buildinfo
+*.uf2
+*.img
+*.img.xz
+*.tgz
+*.tar
+*.tar.gz
+*.tar.xz
+dist/

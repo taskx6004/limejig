@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""LimeJig V0 guarded fixture-control helper CLI."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+TOOL_DIR = Path("/usr/lib/limejig/tools")
+FIRMWARE_DIR = Path("/usr/lib/limejig/firmware")
+CONTEXT_DIR = Path("/usr/share/limejig/context")
+INSTALLED_FIRMWARE_SOURCE = Path("/usr/share/limejig/firmware/rp2040")
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+SOURCE_PYTHON_DIR = PROJECT_ROOT / "host/python"
+if SOURCE_PYTHON_DIR.is_dir():
+    sys.path.insert(0, str(SOURCE_PYTHON_DIR))
+
+from limejig_runtime.records import write_summary_json
+
+
+LOCAL_TOOL_DIR = PROJECT_ROOT / "firmware/rp2040/tools"
+LIME_ANALOG_PROBE = (
+    LOCAL_TOOL_DIR / "lime_analog_probe.py"
+    if (LOCAL_TOOL_DIR / "lime_analog_probe.py").exists()
+    else TOOL_DIR / "lime_analog_probe.py"
+)
+VERIFY_FIRMWARE = (
+    LOCAL_TOOL_DIR / "verify_lime_firmware.py"
+    if (LOCAL_TOOL_DIR / "verify_lime_firmware.py").exists()
+    else TOOL_DIR / "verify_lime_firmware.py"
+)
+
+
+def run(args: list[str]) -> int:
+    completed = subprocess.run(args, check=False)
+    return completed.returncode
+
+
+def capture(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(args, check=False, text=True, capture_output=True)
+
+
+def probe(command: str) -> int:
+    return run([sys.executable, str(LIME_ANALOG_PROBE), command])
+
+
+def probe_capture(command: str, *extra: str) -> subprocess.CompletedProcess[str]:
+    return capture([sys.executable, str(LIME_ANALOG_PROBE), command, *extra])
+
+
+def emit(completed: subprocess.CompletedProcess[str]) -> None:
+    if completed.stdout.strip():
+        print(completed.stdout.strip())
+    if completed.stderr.strip():
+        print(completed.stderr.strip(), file=sys.stderr)
+
+
+def parse_caps(text: str) -> int:
+    for token in text.replace("\n", " ").split():
+        if token.startswith("caps=0x"):
+            try:
+                return int(token.removeprefix("caps=0x"), 16)
+            except ValueError:
+                return 0
+    return 0
+
+
+def has_dut_power_cycle_capability(status_text: str) -> bool:
+    return bool(parse_caps(status_text) & 0x0020) or "dut_power_cycle" in status_text
+
+
+def has_ina236_capability(status_text: str) -> bool:
+    return bool(parse_caps(status_text) & 0x0040) or "ina236_telemetry" in status_text
+
+
+def parse_key_values(text: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        for token in line.strip().split():
+            if "=" not in token:
+                continue
+            key, value = token.split("=", 1)
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", key):
+                values[key] = value
+    return values
+
+
+def parse_current_samples(text: str, interval_ms: int) -> list[dict[str, object]]:
+    samples: list[dict[str, object]] = []
+    for line in text.splitlines():
+        if not line.lstrip().startswith("sample="):
+            continue
+        values = parse_key_values(line)
+        try:
+            index = int(values["sample"])
+            sample: dict[str, object] = {
+                "index": index,
+                "elapsed_ms": index * interval_ms,
+                "current_ma": float(values["current_ma"]),
+                "bus_mv": float(values["bus_mv"]),
+                "power_mw": float(values["power_mw"]),
+                "fault": int(values.get("fault", "0")),
+                "alert": int(values.get("alert", "0")),
+                "cm5_usb_fault": int(values.get("cm5_usb_fault", "0")),
+            }
+        except (KeyError, ValueError):
+            continue
+        samples.append(sample)
+    return samples
+
+
+def cmd_probe_with_board_status(args: argparse.Namespace) -> int:
+    result = probe_capture(args.probe_command)
+    emit(result)
+    if result.returncode != 0:
+        return result.returncode
+
+    status_text = (result.stdout or "") + (result.stderr or "")
+    if has_dut_power_cycle_capability(status_text) or has_ina236_capability(status_text):
+        power = probe_capture("power-status")
+        emit(power)
+        if power.returncode != 0:
+            return power.returncode
+    return 0
+
+
+def cmd_power(args: argparse.Namespace) -> int:
+    extra: list[str] = []
+    if args.probe_command == "power-on":
+        if not args.i_accept_dut_power_on:
+            print("refusing DUT power-on without --i-accept-dut-power-on", file=sys.stderr)
+            return 2
+        extra.append("--i-accept-dut-power-on")
+    result = probe_capture(args.probe_command, *extra)
+    emit(result)
+    return result.returncode
+
+
+def cmd_ina_drain(args: argparse.Namespace) -> int:
+    result = probe_capture("ina-drain", "--samples", str(args.samples))
+    emit(result)
+    return result.returncode
+
+
+def cmd_reset_rp2040(args: argparse.Namespace) -> int:
+    if not args.i_accept_rp2040_reset:
+        print("refusing RP2040 reset without --i-accept-rp2040-reset", file=sys.stderr)
+        return 2
+    result = probe_capture("reset", "--i-accept-rp2040-reset")
+    emit(result)
+    return result.returncode
+
+
+def usb_has_ft601() -> bool:
+    result = capture(["lsusb"])
+    return result.returncode == 0 and "0403:601f" in result.stdout.lower()
+
+
+def lime_device_visible() -> bool:
+    for argv in (["limeDevice", "--full"], ["LimeUtil", "--find"]):
+        if shutil.which(argv[0]) is None:
+            continue
+        try:
+            result = subprocess.run(argv, check=False, text=True, capture_output=True, timeout=20)
+        except subprocess.TimeoutExpired:
+            continue
+        if result.returncode == 0 and "LimeSDR" in (result.stdout + result.stderr):
+            return True
+    return False
+
+
+def sanitize_label(text: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in text.strip())
+    return cleaned.strip("-")[:64] or "dut"
+
+
+def cmd_current_profile(args: argparse.Namespace) -> int:
+    if args.arm and not args.i_accept_dut_power_on:
+        print("refusing DUT power-on profile without --i-accept-dut-power-on", file=sys.stderr)
+        return 2
+
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    label = sanitize_label(args.dut_id)
+    run_dir = Path(args.output_dir).expanduser() / f"{stamp}-current-{label}"
+    run_dir.mkdir(parents=True, exist_ok=False)
+    log_path = run_dir / "current-profile.log"
+    summary_path = run_dir / "summary.json"
+    log_lines: list[str] = []
+    facts: dict[str, object] = {
+        "dut_id": args.dut_id,
+        "arm_requested": args.arm,
+        "keep_powered": args.keep_powered,
+        "samples_requested": args.samples,
+        "interval_ms": args.interval_ms,
+    }
+    failures: list[str] = []
+    current_samples: list[dict[str, object]] = []
+    powered_by_run = False
+
+    def record(name: str, completed: subprocess.CompletedProcess[str]) -> str:
+        combined = ((completed.stdout or "") + (completed.stderr or "")).strip()
+        log_lines.append(f"[{name}] exit={completed.returncode}")
+        if combined:
+            log_lines.append(combined)
+        return combined
+
+    try:
+        status = probe_capture("status")
+        status_text = record("status", status)
+        if status.returncode != 0 or not has_dut_power_cycle_capability(status_text):
+            failures.append("fixture does not advertise DUT power control")
+        if status.returncode == 0 and not has_ina236_capability(status_text):
+            failures.append("fixture does not advertise INA236 telemetry")
+
+        info = probe_capture("ina-info")
+        info_text = record("ina-info", info)
+        facts.update({f"ina_{k}": v for k, v in parse_key_values(info_text).items()})
+        if info.returncode != 0:
+            failures.append("INA236 identity/configuration check failed")
+
+        if not failures and args.arm:
+            power = probe_capture("power-on", "--i-accept-dut-power-on")
+            power_text = record("power-on", power)
+            facts.update({f"power_on_{k}": v for k, v in parse_key_values(power_text).items()})
+            if power.returncode != 0 or "power=on" not in power_text or "fault=1" in power_text:
+                failures.append("DUT 5 V arm failed or eFuse fault asserted")
+            else:
+                powered_by_run = True
+                time.sleep(args.settle_ms / 1000.0)
+
+        profile_text = ""
+        if not failures:
+            profile = probe_capture(
+                "current-profile",
+                "--samples",
+                str(args.samples),
+                "--interval-ms",
+                str(args.interval_ms),
+            )
+            profile_text = record("current-profile", profile)
+            facts.update(parse_key_values(profile_text))
+            current_samples = parse_current_samples(profile_text, args.interval_ms)
+            if profile.returncode != 0:
+                failures.append("INA236 current profile failed")
+            if int(facts.get("fault_samples", "0")) != 0:
+                failures.append("DUT eFuse fault asserted during current profile")
+            if int(facts.get("cm5_usb_fault_samples", "0")) != 0:
+                failures.append("CM5 USB-peripheral eFuse fault asserted during current profile")
+
+        ft601_visible = usb_has_ft601()
+        lime_visible = lime_device_visible() if ft601_visible else False
+        stage = args.stage
+        if stage == "auto":
+            stage = "flashed" if lime_visible else "empty"
+        facts["profile_stage"] = stage
+        facts["ft601_visible"] = ft601_visible
+        facts["lime_device_visible"] = lime_visible
+    except Exception as exc:
+        failures.append(str(exc))
+    finally:
+        if powered_by_run and (failures or not args.keep_powered):
+            off = probe_capture("power-off")
+            record("power-off", off)
+            if off.returncode != 0:
+                failures.append("failed to return DUT 5 V to OFF")
+
+    status_name = "fail" if failures else "pass"
+    final_power = probe_capture("power-status")
+    final_power_text = record("final-power-status", final_power)
+    facts.update({f"final_{k}": v for k, v in parse_key_values(final_power_text).items()})
+    if final_power.returncode != 0:
+        status_name = "fail"
+        failures.append("final DUT power status unavailable")
+
+    log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+    summary = {
+        "profile_type": "dut_5v_current",
+        "status": status_name,
+        "run_dir": str(run_dir),
+        "log_path": str(log_path),
+        "facts": facts,
+        "current_samples": current_samples,
+        "failures": failures,
+    }
+    write_summary_json(summary_path, summary, tool_name="limejig")
+
+    print(f"status={status_name}")
+    print(f"result={'current_profile_complete' if not failures else 'current_profile_failed'}")
+    for key in (
+        "profile_stage",
+        "profile_samples",
+        "current_avg_ma",
+        "current_min_ma",
+        "current_max_ma",
+        "bus_avg_mv",
+        "bus_min_mv",
+        "bus_max_mv",
+        "power_avg_mw",
+        "fault_samples",
+        "alert_samples",
+        "cm5_usb_fault_samples",
+        "final_power",
+    ):
+        if key in facts:
+            print(f"{key}={facts[key]}")
+    print(f"run_dir={run_dir}")
+    print(f"summary={summary_path}")
+    for failure in failures:
+        print(f"failure={failure}", file=sys.stderr)
+    return 0 if not failures else 1
+
+
+def cmd_paths(_args: argparse.Namespace) -> int:
+    print(f"firmware_dir={FIRMWARE_DIR}")
+    print(f"context_dir={CONTEXT_DIR}")
+    print(f"unified_uf2={FIRMWARE_DIR / 'limejig-rp2040-unified.uf2'}")
+    print(f"kicad_archive=/usr/share/limejig/source/limejig-v0-kicad.tar.xz")
+    return 0
+
+
+def cmd_bootloader(args: argparse.Namespace) -> int:
+    if not args.i_accept_rp2040_reboot:
+        print("refusing RP2040 reboot without --i-accept-rp2040-reboot", file=sys.stderr)
+        return 2
+    return probe("bootloader")
+
+
+def cmd_verify_firmware(args: argparse.Namespace) -> int:
+    root = Path(args.root) if args.root else INSTALLED_FIRMWARE_SOURCE
+    if not root.exists():
+        print(f"firmware source root not found: {root}", file=sys.stderr)
+        return 2
+    cmd = [sys.executable, str(VERIFY_FIRMWARE), "--root", str(root)]
+    if args.build_dir:
+        cmd.extend(["--build-dir", args.build_dir, "--require-artifacts"])
+    return run(cmd)
+
+
+def cmd_qspi_erase(args: argparse.Namespace) -> int:
+    if not args.i_accept_qspi_erase:
+        print("refusing QSPI erase without --i-accept-qspi-erase", file=sys.stderr)
+        return 2
+    return run([sys.executable, str(LIME_ANALOG_PROBE), "qspi-erase", "--i-accept-qspi-erase"])
+
+
+def cmd_qspi_program(args: argparse.Namespace) -> int:
+    if not args.i_accept_qspi_program:
+        print("refusing QSPI program without --i-accept-qspi-program", file=sys.stderr)
+        return 2
+    cmd = [
+        sys.executable,
+        str(LIME_ANALOG_PROBE),
+        "qspi-program",
+        "--image",
+        args.image,
+        "--i-accept-qspi-program",
+    ]
+    if args.expected_sha256:
+        cmd.extend(["--expected-sha256", args.expected_sha256])
+    cmd.extend(
+        ["--minimum-powered-current-ma", str(args.minimum_powered_current_ma)]
+    )
+    return run(cmd)
+
+
+def cmd_power_cycle_dut(args: argparse.Namespace) -> int:
+    if not args.i_accept_dut_power_cycle:
+        print("refusing DUT power-cycle without --i-accept-dut-power-cycle", file=sys.stderr)
+        return 2
+
+    status = capture([sys.executable, str(LIME_ANALOG_PROBE), "status"])
+    status_text = (status.stdout or "") + (status.stderr or "")
+    if status_text.strip():
+        print(f"fixture_status={status_text.strip()}")
+    if status.returncode != 0:
+        print("result=dut_power_cycle_status_failed")
+        print("manual_required=1")
+        return 3 if args.if_supported else 1
+
+    if not has_dut_power_cycle_capability(status_text):
+        print("result=dut_power_cycle_unsupported")
+        print("manual_required=1")
+        return 3 if args.if_supported else 1
+
+    cmd = [
+        sys.executable,
+        str(LIME_ANALOG_PROBE),
+        "dut-power-cycle",
+        "--off-ms",
+        str(args.off_ms),
+        "--settle-ms",
+        str(args.settle_ms),
+        "--i-accept-dut-power-cycle",
+    ]
+    result = capture(cmd)
+    if result.stdout.strip():
+        print(result.stdout.strip())
+    if result.stderr.strip():
+        print(result.stderr.strip(), file=sys.stderr)
+
+    if result.returncode == 0 and "LDP cycle done" in result.stdout:
+        print("result=dut_power_cycle_done")
+        return 0
+
+    print("result=dut_power_cycle_failed")
+    return result.returncode if result.returncode else 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="LimeJig V0 helper CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    for name in ("test-info", "info"):
+        sp = sub.add_parser(name)
+        sp.set_defaults(func=lambda _args, command=name: probe(command))
+
+    for name in ("status", "safe"):
+        sp = sub.add_parser(name)
+        sp.set_defaults(func=cmd_probe_with_board_status, probe_command=name)
+
+    for name in ("qspi-info", "qspi-status", "qspi-detect", "qspi-vtref-diag"):
+        sp = sub.add_parser(name)
+        sp.set_defaults(func=lambda _args, command=name: probe(command))
+
+    sp = sub.add_parser("qspi-erase")
+    sp.add_argument("--i-accept-qspi-erase", action="store_true")
+    sp.set_defaults(func=cmd_qspi_erase)
+
+    sp = sub.add_parser("qspi-program")
+    sp.add_argument("--image", required=True)
+    sp.add_argument("--expected-sha256")
+    sp.add_argument("--minimum-powered-current-ma", type=float, default=10.0)
+    sp.add_argument("--i-accept-qspi-program", action="store_true")
+    sp.set_defaults(func=cmd_qspi_program)
+
+    sp = sub.add_parser("power-cycle-dut")
+    sp.add_argument("--off-ms", type=int, default=1000)
+    sp.add_argument("--settle-ms", type=int, default=5000)
+    sp.add_argument("--if-supported", action="store_true",
+                    help="return manual_required instead of treating unsupported fixture power control as an operator error")
+    sp.add_argument("--i-accept-dut-power-cycle", action="store_true")
+    sp.set_defaults(func=cmd_power_cycle_dut)
+
+    for name, probe_name in (
+        ("power-status", "power-status"),
+        ("power-off-dut", "power-off"),
+        ("power-on-dut", "power-on"),
+        ("ina-info", "ina-info"),
+        ("ina-read", "ina-read"),
+    ):
+        sp = sub.add_parser(name)
+        if name == "power-on-dut":
+            sp.add_argument("--i-accept-dut-power-on", action="store_true")
+        sp.set_defaults(func=cmd_power, probe_command=probe_name)
+
+    sp = sub.add_parser("ina-drain")
+    sp.add_argument("--samples", type=int, default=24)
+    sp.set_defaults(func=cmd_ina_drain)
+
+    sp = sub.add_parser("current-profile")
+    sp.add_argument("--dut-id", default="operator")
+    sp.add_argument("--output-dir", default="~/limejig-batch-logs")
+    sp.add_argument("--stage", choices=("auto", "empty", "flashed"), default="auto")
+    sp.add_argument("--samples", type=int, default=30)
+    sp.add_argument("--interval-ms", type=int, default=100)
+    sp.add_argument("--settle-ms", type=int, default=750)
+    sp.add_argument("--arm", action="store_true")
+    sp.add_argument("--keep-powered", action="store_true")
+    sp.add_argument("--i-accept-dut-power-on", action="store_true")
+    sp.set_defaults(func=cmd_current_profile)
+
+    sp = sub.add_parser("bootloader")
+    sp.add_argument("--i-accept-rp2040-reboot", action="store_true")
+    sp.set_defaults(func=cmd_bootloader)
+
+    sp = sub.add_parser("reset-rp2040")
+    sp.add_argument("--i-accept-rp2040-reset", action="store_true")
+    sp.set_defaults(func=cmd_reset_rp2040)
+
+    sp = sub.add_parser("verify-firmware")
+    sp.add_argument("--root", help="firmware/rp2040 source root")
+    sp.add_argument("--build-dir")
+    sp.set_defaults(func=cmd_verify_firmware)
+
+    sp = sub.add_parser("paths")
+    sp.set_defaults(func=cmd_paths)
+
+    return args.func(args) if (args := parser.parse_args()) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

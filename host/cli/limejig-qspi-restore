@@ -1,0 +1,623 @@
+#!/usr/bin/env python3
+"""Restore LimeSDR Mini V2.2 QSPI through unified LimeJig firmware."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import selectors
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+SOURCE_PYTHON_DIR = PROJECT_ROOT / "host/python"
+if SOURCE_PYTHON_DIR.is_dir():
+    sys.path.insert(0, str(SOURCE_PYTHON_DIR))
+
+from limejig_runtime.records import write_summary_json
+
+
+IMAGE_SHA256 = "0a2002f6062b0048a6e19399a5e6a4eece89a22de49a400b36b39f013944eadb"
+INSTALLED_IMAGE = Path("/usr/share/LimeSuite/images/23.11/LimeSDR-Mini_HW_2.0_r2.2.bit")
+LOCAL_IMAGE = PROJECT_ROOT / "packages/limesuite/debian/local-images/23.11/LimeSDR-Mini_HW_2.0_r2.2.bit"
+UNIFIED_MARKER = "LIMEJ1 1.0"
+QSPI_PROTOCOL_MARKER = "LIMEQ1 0.2"
+FT601_USB_ID = "0403:601f"
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def default_path(installed: Path, local: Path) -> Path:
+    return installed if installed.exists() else local
+
+
+def sanitize_label(text: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in text.strip())
+    return cleaned.strip("-")[:64] or "dut"
+
+
+def output_float(text: str, key: str) -> float | None:
+    match = re.search(rf"(?:^|\s){re.escape(key)}=(-?\d+(?:\.\d+)?)(?:\s|$)", text)
+    return float(match.group(1)) if match else None
+
+
+def parse_qspi_current_samples(text: str) -> list[dict[str, Any]]:
+    samples: list[dict[str, Any]] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("qspi_current_sample "):
+            continue
+        values: dict[str, str] = {}
+        for token in line.split()[1:]:
+            if "=" not in token:
+                continue
+            key, value = token.split("=", 1)
+            values[key] = value
+        try:
+            samples.append(
+                {
+                    "phase": values["phase"],
+                    "bytes": int(values["bytes"]),
+                    "total": int(values["total"]),
+                    "ina": values["ina"],
+                    "power": values["power"],
+                    "current_ma": float(values["current_ma"]),
+                    "bus_mv": float(values["bus_mv"]),
+                    "power_mw": float(values["power_mw"]),
+                    "fault": int(values.get("fault", "0")),
+                    "alert": int(values.get("alert", "0")),
+                    "cm5_usb_fault": int(values.get("cm5_usb_fault", "0")),
+                }
+            )
+        except (KeyError, ValueError):
+            continue
+    return samples
+
+
+class RestoreRun:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.failures: list[str] = []
+        self.commands: list[dict[str, Any]] = []
+        self.facts: dict[str, Any] = {}
+        label = sanitize_label(args.dut_id)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.run_dir = Path(args.output_dir).expanduser() / f"{stamp}-qspi-restore-{label}"
+        self.run_dir.mkdir(parents=True, exist_ok=False)
+        self.log_path = self.run_dir / "qspi-restore.log"
+        self.summary_path = self.run_dir / "summary.json"
+        self.transaction_path = self.run_dir / "transaction.json"
+
+    def log(self, text: str) -> None:
+        print(text, flush=True)
+        with self.log_path.open("a", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.write("\n")
+
+    def require_tools(self, names: list[str]) -> bool:
+        missing = [name for name in names if shutil.which(name) is None]
+        if missing:
+            self.failures.append("missing required command(s): " + ", ".join(missing))
+            return False
+        return True
+
+    def stream_process(
+        self,
+        argv: list[str],
+        timeout: int,
+    ) -> tuple[subprocess.CompletedProcess[str], bool]:
+        process = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+        if process.stdout is None:
+            process.kill()
+            process.wait()
+            return subprocess.CompletedProcess(argv, 125, "", "stdout pipe unavailable"), False
+
+        captured = bytearray()
+        pending = bytearray()
+
+        def consume(chunk: bytes) -> None:
+            if not chunk:
+                return
+            captured.extend(chunk)
+            pending.extend(chunk)
+            while b"\n" in pending:
+                raw_line, _, remainder = pending.partition(b"\n")
+                pending[:] = remainder
+                self.log(raw_line.decode("utf-8", errors="replace").rstrip("\r"))
+
+        selector = selectors.DefaultSelector()
+        selector.register(process.stdout, selectors.EVENT_READ)
+        deadline = time.monotonic() + timeout
+        timed_out = False
+        try:
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    process.kill()
+                    break
+                for key, _ in selector.select(timeout=min(0.1, remaining)):
+                    chunk = os.read(key.fd, 4096)
+                    if chunk:
+                        consume(chunk)
+                    else:
+                        selector.unregister(key.fileobj)
+        finally:
+            selector.close()
+
+        try:
+            tail, _ = process.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            tail, _ = process.communicate()
+            timed_out = True
+        consume(tail or b"")
+        if pending:
+            self.log(pending.decode("utf-8", errors="replace").rstrip("\r"))
+        return subprocess.CompletedProcess(
+            argv,
+            124 if timed_out else process.returncode,
+            captured.decode("utf-8", errors="replace"),
+            "",
+        ), timed_out
+
+    def run(
+        self,
+        argv: list[str],
+        timeout: int,
+        *,
+        required: bool = True,
+        stream: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        self.log("$ " + " ".join(argv))
+        if stream:
+            completed, timed_out = self.stream_process(argv, timeout)
+        else:
+            try:
+                completed = subprocess.run(
+                    argv,
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=timeout,
+                    check=False,
+                )
+                timed_out = False
+            except subprocess.TimeoutExpired as exc:
+                completed = subprocess.CompletedProcess(
+                    argv,
+                    124,
+                    exc.stdout if isinstance(exc.stdout, str) else "",
+                    exc.stderr if isinstance(exc.stderr, str) else "",
+                )
+                timed_out = True
+            if completed.stdout.strip():
+                self.log(completed.stdout.rstrip())
+            if completed.stderr.strip():
+                self.log(completed.stderr.rstrip())
+        self.log(f"exit={completed.returncode}{' timeout' if timed_out else ''}")
+        if required and completed.returncode != 0:
+            self.failures.append(f"command failed: {' '.join(argv)}")
+        self.commands.append(
+            {
+                "argv": argv,
+                "returncode": completed.returncode,
+                "timeout": timed_out,
+                "required": required,
+            }
+        )
+        return completed
+
+    def write_transaction(self, state: str, **values: Any) -> None:
+        payload = {
+            "state": state,
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+            "dut_id": self.args.dut_id,
+            **values,
+        }
+        temporary = self.transaction_path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        temporary.replace(self.transaction_path)
+
+    def usb_id_visible(self, usb_id: str) -> bool:
+        proc = subprocess.run(["lsusb"], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        return proc.returncode == 0 and usb_id.lower() in proc.stdout.lower()
+
+    def wait_usb_id(self, usb_id: str, timeout_sec: float) -> bool:
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            if self.usb_id_visible(usb_id):
+                return True
+            time.sleep(0.5)
+        return self.usb_id_visible(usb_id)
+
+    def test_info(self) -> str:
+        proc = self.run(["limejig", "test-info"], 20, required=False)
+        return (proc.stdout + proc.stderr).strip()
+
+    def finish(self, status: str, result: str) -> int:
+        summary = {
+            "status": status,
+            "result": result,
+            "run_dir": str(self.run_dir),
+            "dut_id": self.args.dut_id,
+            "facts": self.facts,
+            "failures": self.failures,
+            "commands": self.commands,
+            "power_cycle_required": status == "pass",
+        }
+        write_summary_json(
+            self.summary_path,
+            summary,
+            tool_name="limejig-qspi-restore",
+        )
+        self.log(f"run_dir={self.run_dir}")
+        self.log(f"status={status}")
+        self.log(f"result={result}")
+        self.log(f"power_cycle_required={str(status == 'pass').lower()}")
+        self.log(f"summary={self.summary_path}")
+        self.write_transaction("complete", status=status, result=result)
+        return 0 if status == "pass" else 1
+
+    def arm_dut_power(self, stage: str) -> bool:
+        fact_prefix = stage.replace("-", "_")
+        power = self.run(
+            ["limejig", "power-on-dut", "--i-accept-dut-power-on"],
+            20,
+            required=False,
+        )
+        text = power.stdout + power.stderr
+        self.facts[f"{fact_prefix}_dut_power"] = text.strip()
+        # An attempted arm can mutate GPIO9 even if the returned status is bad;
+        # the finally path therefore always requests 5 V OFF.
+        if power.returncode != 0 or "power=on" not in text or "fault=1" in text:
+            self.failures.append(f"DUT 5 V could not be armed for {stage}")
+            return False
+
+        if self.args.power_settle > 0:
+            self.log(f"waiting {self.args.power_settle:.3f} s for DUT 5 V to settle before {stage}")
+            time.sleep(self.args.power_settle)
+
+        telemetry = self.run(["limejig", "ina-read"], 20, required=False)
+        self.facts[f"{fact_prefix}_ina"] = (telemetry.stdout + telemetry.stderr).strip()
+
+        return True
+
+    def power_off_dut(self) -> None:
+        power = self.run(["limejig", "power-off-dut"], 20, required=False)
+        text = power.stdout + power.stderr
+        self.facts["final_dut_power"] = text.strip()
+        if power.returncode != 0 or "power=off" not in text:
+            self.failures.append("failed to return DUT 5 V to OFF")
+
+    def force_safe(self) -> None:
+        safe = self.run(["limejig", "safe"], 20, required=False)
+        text = safe.stdout + safe.stderr
+        self.facts["final_rp2040_safe"] = text.strip()
+        if safe.returncode != 0 or "guarded_reset" not in text:
+            self.failures.append("failed to force the RP2040/U11 safe state")
+
+    def run_restore(self) -> int:
+        image = Path(self.args.image)
+        self.facts.update(
+            {
+                "image": str(image),
+                "expected_sha256": self.args.expected_sha256,
+                "execute": self.args.execute,
+                "required_rp2040_marker": UNIFIED_MARKER,
+            }
+        )
+        self.write_transaction("preflight")
+        if not self.require_tools(["limejig", "lsusb"]):
+            return self.finish("fail", "qspi_restore_missing_tools")
+        if not image.exists():
+            self.failures.append(f"missing QSPI image: {image}")
+            return self.finish("fail", "qspi_restore_image_missing")
+        actual_sha = sha256_file(image)
+        self.facts["image_sha256"] = actual_sha
+        if actual_sha.lower() != self.args.expected_sha256.lower():
+            self.failures.append(f"image SHA256 mismatch: {actual_sha}")
+            return self.finish("fail", "qspi_restore_image_sha_mismatch")
+        if not self.args.execute:
+            return self.finish("blocked", "qspi_restore_dry_run_ready")
+        if not self.args.i_accept_qspi_program:
+            return self.finish("blocked", "qspi_restore_missing_acceptance")
+
+        status = "fail"
+        result = "qspi_restore_unknown_failure"
+        try:
+            test_info = self.test_info()
+            self.facts["rp2040_test_info"] = test_info
+            if UNIFIED_MARKER not in test_info:
+                self.failures.append(
+                    f"unified RP2040 firmware required ({UNIFIED_MARKER}); got {test_info!r}"
+                )
+                result = "qspi_restore_unified_firmware_required"
+            else:
+                qspi_info = self.run(["limejig", "qspi-info"], 20, required=False)
+                qspi_info_text = qspi_info.stdout + qspi_info.stderr
+                self.facts["qspi_info"] = qspi_info_text.strip()
+                if qspi_info.returncode != 0 or QSPI_PROTOCOL_MARKER not in qspi_info_text:
+                    self.failures.append(
+                        f"unified QSPI protocol required ({QSPI_PROTOCOL_MARKER})"
+                    )
+                    result = "qspi_restore_unified_qspi_unavailable"
+
+            # One uninterrupted U9 power session covers detect, erase, and
+            # programming.  FT601 is observed but is deliberately not a
+            # prerequisite: an erased or interrupted DUT QSPI image can keep
+            # FT601 from enumerating, and this JTAG path is the first-stage
+            # recovery mechanism for exactly that state.  ECP5 IDCODE, flash
+            # JEDEC ID, VTREF, current telemetry, and explicit acceptance are
+            # the independent destructive-write guards.
+            if not self.failures and not self.arm_dut_power("unified_session"):
+                result = "qspi_restore_power_failed"
+            elif not self.failures:
+                ft601_visible = self.wait_usb_id(FT601_USB_ID, self.args.ft601_wait)
+                self.facts["unified_session_ft601_visible"] = ft601_visible
+                self.facts["ft601_observation"] = (
+                    "visible_before_qspi_restore"
+                    if ft601_visible
+                    else "not_visible_first_stage_recovery"
+                )
+                if not ft601_visible:
+                    self.log(
+                        f"FT601 {FT601_USB_ID} is not visible; continuing first-stage "
+                        "QSPI recovery under ECP5/flash/VTREF/current guards"
+                    )
+
+            if not self.failures:
+                detect = self.run(["limejig", "qspi-detect"], 60, required=False)
+                if detect is None:
+                    detect_text = ""
+                    detect_returncode = 1
+                else:
+                    detect_text = detect.stdout + detect.stderr
+                    detect_returncode = detect.returncode
+                self.facts["qspi_detect"] = detect_text.strip()
+                post_detect_telemetry = self.run(["limejig", "ina-read"], 20, required=False)
+                post_detect_ina = post_detect_telemetry.stdout + post_detect_telemetry.stderr
+                self.facts["qspi_post_detect_ina"] = post_detect_ina.strip()
+                post_detect_current_ma = output_float(post_detect_ina, "current_ma")
+                service_current_ma = output_float(
+                    str(self.facts.get("unified_session_ina", "")), "current_ma"
+                )
+                self.facts["qspi_service_current_ma"] = service_current_ma
+                self.facts["qspi_post_detect_current_ma"] = post_detect_current_ma
+                vtref_match = re.search(r"(?:^|\s)vt=(\d+)(?:\s|$)", detect_text)
+                vtref_mv = int(vtref_match.group(1)) if vtref_match else None
+                self.facts["qspi_vtref_mv"] = vtref_mv
+                detect_matched = (
+                    detect_returncode == 0
+                    and "id=41112043" in detect_text
+                    and "je=ef4018" in detect_text
+                )
+                if detect is not None and not detect_matched:
+                    vtref_diag = self.run(["limejig", "qspi-vtref-diag"], 20, required=False)
+                    self.facts["qspi_vtref_diag"] = (vtref_diag.stdout + vtref_diag.stderr).strip()
+                current_contact_lost = (
+                    detect is not None
+                    and post_detect_current_ma is not None
+                    and post_detect_current_ma < self.args.minimum_powered_current_ma
+                )
+                if current_contact_lost:
+                    self.failures.append(
+                        "DUT current collapsed while the 5 V load switch remained armed "
+                        f"({service_current_ma!s} -> {post_detect_current_ma:.3f} mA); "
+                        "the DUT/J1.7 power contact was lost and QSPI was not modified"
+                    )
+                    result = "qspi_restore_dut_power_contact_lost"
+                elif vtref_mv is not None and not 2800 <= vtref_mv <= 3600:
+                    self.failures.append(
+                        f"DUT VTREF is outside the guarded 2.8-3.6 V range ({vtref_mv} mV); "
+                        "the JTAG translator remained disabled; inspect qspi_vtref_diag for the "
+                        "J1.6/R24/R15 sense-path signature"
+                    )
+                    result = "qspi_restore_vtref_missing"
+                elif not detect_matched:
+                    self.failures.append("RP2040-native QSPI detect did not match ECP5/W25Q128")
+                    result = "qspi_restore_detect_failed"
+                else:
+                    self.write_transaction("erase_started", image_sha256=actual_sha)
+                    erase = self.run(
+                        ["limejig", "qspi-erase", "--i-accept-qspi-erase"],
+                        180,
+                        required=False,
+                    )
+                    erase_text = erase.stdout + erase.stderr
+                    self.facts["qspi_erase"] = erase_text.strip()
+                    if erase.returncode != 0 or "LQ erase done" not in erase_text:
+                        self.failures.append("RP2040-native QSPI erase failed")
+                        result = "qspi_restore_erase_failed"
+                    else:
+                        self.write_transaction("erased", image_sha256=actual_sha)
+
+            if not self.failures:
+                self.write_transaction(
+                    "program_started", image_sha256=actual_sha, image_bytes=image.stat().st_size
+                )
+                program = self.run(
+                    [
+                        "limejig",
+                        "qspi-program",
+                        "--image",
+                        str(image),
+                        "--expected-sha256",
+                        self.args.expected_sha256,
+                        "--minimum-powered-current-ma",
+                        str(self.args.minimum_powered_current_ma),
+                        "--i-accept-qspi-program",
+                    ],
+                    self.args.program_timeout,
+                    stream=True,
+                )
+                program_text = program.stdout + program.stderr
+                current_samples = parse_qspi_current_samples(program_text)
+                self.facts["qspi_program_current_sample_count"] = len(current_samples)
+                if current_samples:
+                    currents = [float(sample["current_ma"]) for sample in current_samples]
+                    self.facts["qspi_program_current_min_ma"] = round(min(currents), 3)
+                    self.facts["qspi_program_current_max_ma"] = round(max(currents), 3)
+                    self.facts["qspi_program_current_avg_ma"] = round(
+                        sum(currents) / len(currents), 3
+                    )
+                    self.facts["qspi_program_current_fault_samples"] = sum(
+                        bool(sample["fault"] or sample["cm5_usb_fault"])
+                        for sample in current_samples
+                    )
+                if (
+                    program.returncode != 0
+                    or "qspi-program complete" not in program_text
+                    or not current_samples
+                ):
+                    if not current_samples:
+                        self.failures.append("QSPI program emitted no live INA236 samples")
+                    self.failures.append("RP2040-native QSPI program failed")
+                    result = "qspi_restore_program_failed"
+                else:
+                    self.write_transaction(
+                        "program_complete",
+                        image_sha256=actual_sha,
+                        image_bytes=image.stat().st_size,
+                    )
+                    status = "pass"
+                    result = "qspi_restore_programmed_power_cycle_required"
+        finally:
+            self.write_transaction("safe_closeout", pending_result=result)
+            self.force_safe()
+            self.power_off_dut()
+            if status == "pass" and self.failures:
+                status = "fail"
+                result = "qspi_restore_safe_closeout_failed"
+        return self.finish(status, result)
+
+
+def self_test(args: argparse.Namespace) -> int:
+    image = Path(args.image)
+    if not image.exists():
+        print(f"limejig-qspi-restore self-test failed: image missing: {image}", file=sys.stderr)
+        return 1
+    digest = sha256_file(image)
+    if digest != args.expected_sha256:
+        print(f"limejig-qspi-restore self-test failed: image SHA {digest}", file=sys.stderr)
+        return 1
+    source = Path(__file__).read_text(encoding="utf-8")
+    obsolete_ft601_gates = (
+        "require_ft601=" + "True",
+        "FT601 Lime profile prerequisite" + " did not pass",
+    )
+    if any(token in source for token in obsolete_ft601_gates):
+        print(
+            "limejig-qspi-restore self-test failed: FT601 still blocks first-stage QSPI recovery",
+            file=sys.stderr,
+        )
+        return 1
+    samples = parse_qspi_current_samples(
+        "noise\n"
+        "qspi_current_sample phase=begin bytes=0 total=1024 ina=ok power=on "
+        "current_ma=101.250 bus_mv=4998.400 power_mw=506.400 shunt_uv=50.000 "
+        "fault=0 alert=0 cm5_usb_fault=0 mask=0x0000\n"
+        "qspi_current_sample phase=complete bytes=1024 total=1024 ina=ok power=on "
+        "current_ma=103.500 bus_mv=4996.800 power_mw=516.800 shunt_uv=52.500 "
+        "fault=0 alert=0 cm5_usb_fault=0 mask=0x0000\n"
+    )
+    if len(samples) != 2 or samples[-1]["bytes"] != 1024 or samples[0]["current_ma"] != 101.25:
+        print("limejig-qspi-restore self-test failed: current stream parser", file=sys.stderr)
+        return 1
+    with tempfile.TemporaryDirectory(prefix="limejig-qspi-self-test-") as output_dir:
+        stream_run = RestoreRun(
+            argparse.Namespace(dut_id="self-test", output_dir=output_dir)
+        )
+        streamed = stream_run.run(
+            [
+                "/bin/sh",
+                "-c",
+                "printf 'stream-one\\n'; sleep 0.05; printf 'stream-two\\n'",
+            ],
+            2,
+            stream=True,
+        )
+        if (
+            streamed.returncode != 0
+            or "stream-one" not in streamed.stdout
+            or "stream-two" not in streamed.stdout
+            or len(stream_run.commands) != 1
+        ):
+            print("limejig-qspi-restore self-test failed: streamed process", file=sys.stderr)
+            return 1
+    print("limejig-qspi-restore self-test ok")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Restore DUT QSPI using the installed unified RP2040 firmware"
+    )
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--i-accept-qspi-program", action="store_true")
+    parser.add_argument("--dut-id", default="gui-panel")
+    parser.add_argument("--output-dir", default="~/limejig-batch-logs")
+    parser.add_argument("--image", default=str(default_path(INSTALLED_IMAGE, LOCAL_IMAGE)))
+    parser.add_argument("--expected-sha256", default=IMAGE_SHA256)
+    parser.add_argument(
+        "--minimum-powered-current-ma",
+        type=float,
+        default=10.0,
+        help="classify lower post-detect current as a lost DUT/J1.7 power contact",
+    )
+    parser.add_argument("--program-timeout", type=int, default=900)
+    parser.add_argument(
+        "--power-settle",
+        type=float,
+        default=1.0,
+        help="seconds to wait after the single DUT 5 V arm before probing the DUT",
+    )
+    parser.add_argument(
+        "--ft601-wait",
+        type=float,
+        default=3.0,
+        help=(
+            "seconds to observe FT601 enumeration before first-stage QSPI recovery; "
+            "absence is recorded but does not block the independent JTAG recovery path"
+        ),
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.self_test:
+        return self_test(args)
+    try:
+        return RestoreRun(args).run_restore()
+    except Exception as exc:
+        print("status=fail")
+        print("result=qspi_restore_exception")
+        print(f"reason={exc}")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,67 @@
+(footprint "R_0402"
+  (version 20241229)
+  (generator "generate_passive_footprints.py")
+  (layer "F.Cu")
+  (descr "resistor chip footprint, dimensions from inspected A7-FX3 passive library")
+  (tags "resistor passive chip")
+  (attr smd)
+  (property "Reference" "REF**"
+    (at 0 1.15 0)
+    (layer "F.SilkS")
+    (effects (font (size 1 1) (thickness 0.15)))
+  )
+  (property "Value" "R_0402"
+    (at 0 1.15 0)
+    (layer "F.Fab")
+    (effects (font (size 1 1) (thickness 0.15)))
+  )
+  (property "Datasheet" ""
+    (at 0 0 0)
+    (layer "F.Fab")
+    (hide yes)
+    (effects (font (size 1 1) (thickness 0.15)))
+  )
+  (property "Description" ""
+    (at 0 0 0)
+    (layer "F.Fab")
+    (hide yes)
+    (effects (font (size 1 1) (thickness 0.15)))
+  )
+  (fp_rect
+    (start -0.5 -0.25)
+    (end 0.5 0.25)
+    (stroke (width 0.01) (type solid))
+    (fill no)
+    (layer "F.Fab")
+  )
+  (fp_text user "${REFERENCE}"
+    (at 0 1.15 0)
+    (layer "F.Fab")
+    (effects (font (size 0.7 0.7) (thickness 0.10)))
+  )
+  (pad "1" smd rect
+    (at -0.4 0)
+    (size 0.35 0.6)
+    (layers "F.Cu" "F.Paste" "F.Mask")
+    (thermal_bridge_angle 45)
+  )
+  (pad "2" smd rect
+    (at 0.4 0)
+    (size 0.35 0.6)
+    (layers "F.Cu" "F.Paste" "F.Mask")
+    (thermal_bridge_angle 45)
+  )
+  (fp_rect
+    (start -0.75 -0.5)
+    (end 0.75 0.5)
+    (stroke (width 0.05) (type solid))
+    (fill no)
+    (layer "F.CrtYd")
+  )
+  
+	(model "${KIPRJMOD}/footprints/step/R_0402.step"
+		(offset (xyz 0 0 0))
+		(scale (xyz 1 1 1))
+		(rotate (xyz 0 0 0))
+	)
+)

@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://limejig.local/schema/limejig-result-v1.schema.json",
+  "title": "LimeJig result record v1",
+  "type": "object",
+  "required": [
+    "record_schema",
+    "record_schema_version",
+    "record_complete",
+    "created_at_utc",
+    "tool",
+    "provenance",
+    "status"
+  ],
+  "properties": {
+    "record_schema": {
+      "const": "limejig.result/v1"
+    },
+    "record_schema_version": {
+      "const": 1
+    },
+    "record_complete": {
+      "const": true
+    },
+    "created_at_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "tool": {
+      "type": "object",
+      "required": ["name", "record_writer_version"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "record_writer_version": {"const": 1}
+      },
+      "additionalProperties": true
+    },
+    "provenance": {
+      "type": "object",
+      "required": ["policy", "build", "host"],
+      "properties": {
+        "policy": {
+          "type": "object",
+          "required": ["policy_id", "policy_version", "sha256"],
+          "properties": {
+            "policy_id": {"type": "string", "minLength": 1},
+            "policy_version": {"type": "string", "minLength": 1},
+            "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          }
+        },
+        "build": {"type": "object"},
+        "host": {"type": "object"}
+      }
+    },
+    "status": {
+      "type": "string",
+      "enum": ["pass", "warn", "fail", "blocked", "guarded"]
+    }
+  },
+  "additionalProperties": true
+}

@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "policy_id": "limejig.limesdr-mini-v2.acceptance",
+  "policy_version": "2026-07-17.1",
+  "status": "bench_confirmed",
+  "authority": [
+    "Lime Microsystems confirmation for HW7 TX2-to-LNA_W",
+    "LimeJig bench records",
+    "board-specific BOM review"
+  ],
+  "tone": {
+    "expected_mhz": 5.0,
+    "tolerance_mhz": 0.05
+  },
+  "hardware": {
+    "5": {
+      "board_revision": "v2.2",
+      "vctcxo": {
+        "legacy_failure_classification": "fail",
+        "reason": "HW5 uses the legacy VCTCXO acceptance behavior."
+      },
+      "rf_loopback": {
+        "tx1_lnah_dbfs": {
+          "min": -40.0,
+          "max": -20.0
+        },
+        "tx2_lnaw_dbfs": {
+          "legacy_min": -40.0,
+          "min": -40.0,
+          "max": -20.0,
+          "allowed_outliers": 0,
+          "outlier_max_deviation_db": 0.0
+        }
+      }
+    },
+    "7": {
+      "board_revision": "v2.4",
+      "vctcxo": {
+        "legacy_failure_classification": "bom_exception",
+        "reason": "HW7/v2.4 uses the narrower-range VCTCXO BOM; the legacy LimeQuickTest range result is recorded as a BOM exception and does not fail the DUT."
+      },
+      "rf_loopback": {
+        "tx1_lnah_dbfs": {
+          "min": -30.0,
+          "max": -10.0
+        },
+        "tx2_lnaw_dbfs": {
+          "legacy_min": -30.0,
+          "min": -35.0,
+          "max": -10.0,
+          "allowed_outliers": 1,
+          "outlier_max_deviation_db": 3.0,
+          "reason": "Lime Microsystems confirmed that -32 dBFS is acceptable for HW7/v2.4 TX2-to-LNA_W. The fixture accepts -35..-10 dBFS when the +5 MHz tone is valid and TX1-to-LNA_H remains inside its normal window.",
+          "outlier_reason": "One isolated HW7/v2.4 TX2-to-LNA_W amplitude point may be outside the accepted window when it remains within 3 dB of the accepted plateau samples. It is a warning, not a DUT failure; a second, severe, wrong-tone, or missing point fails."
+        }
+      }
+    }
+  },
+  "thermal_defaults": {
+    "stable_rows": 3,
+    "min_soak_seconds": 180.0,
+    "max_soak_seconds": 600.0,
+    "window_seconds": 90.0,
+    "window_min_samples": 6,
+    "slope_limit_c_per_min": 0.75,
+    "window_span_limit_c": 2.0,
+    "high_watermark_epsilon_c": 1.0,
+    "high_watermark_hold_seconds": 60.0,
+    "max_acceptance_temp_c": 50.0
+  },
+  "rgb_indicator": {
+    "acceptance_gate": false,
+    "mapping_authority": "empirical_bench_over_datasheet",
+    "logical_to_physical": {
+      "green": "green",
+      "red": "blue",
+      "blue": "unverified"
+    },
+    "note": "The datasheet color mapping is rejected by bench observation. Green is correct; the intended red path lights the physical blue channel."
+  }
+}

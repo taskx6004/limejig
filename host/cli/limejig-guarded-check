@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""Run guarded LimeJig operator-panel checks without persistent writes."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from typing import Any
+
+
+SOURCE_PYTHON_DIR = Path(__file__).resolve().parents[1] / "python"
+if SOURCE_PYTHON_DIR.is_dir():
+    sys.path.insert(0, str(SOURCE_PYTHON_DIR))
+
+from limejig_runtime.records import write_summary_json
+
+
+class GuardRun:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.failures: list[str] = []
+        self.warnings: list[str] = []
+        self.commands: list[dict[str, Any]] = []
+        self.facts: dict[str, Any] = {}
+        self.run_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        label = sanitize_label(args.dut_id) if args.dut_id else "unlabeled"
+        self.run_dir = (
+            Path(args.output_dir).expanduser()
+            / f"{self.run_id}-guard-{args.check}-{label}"
+        ).resolve()
+        self.run_dir.mkdir(parents=True, exist_ok=False)
+        self.log_path = self.run_dir / "guard.log"
+        self.summary_path = self.run_dir / "summary.json"
+
+    def log(self, text: str) -> None:
+        print(text)
+        with self.log_path.open("a", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.write("\n")
+
+    def require_tools(self, names: list[str]) -> None:
+        for name in names:
+            if shutil.which(name) is None:
+                self.failures.append(f"missing command: {name}")
+
+    def run(
+        self,
+        name: str,
+        argv: list[str],
+        timeout: int,
+        *,
+        required: bool = True,
+        expect: str | None = None,
+    ) -> subprocess.CompletedProcess[str] | None:
+        quoted = " ".join(shlex.quote(item) for item in argv)
+        self.log(f"$ {quoted}")
+        timed_out = False
+        try:
+            completed = subprocess.run(
+                argv,
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            stdout = exc.stdout if isinstance(exc.stdout, str) else ""
+            stderr = exc.stderr if isinstance(exc.stderr, str) else ""
+            completed = subprocess.CompletedProcess(argv, 124, stdout, stderr)
+
+        stdout = completed.stdout or ""
+        stderr = completed.stderr or ""
+        if stdout.strip():
+            self.log(stdout.rstrip())
+        if stderr.strip():
+            self.log(stderr.rstrip())
+        self.log(f"{name}: exit {completed.returncode}{' timeout' if timed_out else ''}")
+
+        ok = completed.returncode == 0 and not timed_out
+        if expect is not None and expect not in stdout and expect not in stderr:
+            ok = False
+            self.failures.append(f"{name}: expected {expect!r}")
+        if required and not ok:
+            self.failures.append(f"{name}: command failed")
+
+        self.commands.append(
+            {
+                "name": name,
+                "argv": argv,
+                "exit_code": completed.returncode,
+                "timeout": timed_out,
+                "required": required,
+                "ok": ok,
+            }
+        )
+        return completed
+
+    def safe_preflight(self) -> bool:
+        info = self.run(
+            "pico test-info",
+            ["limejig", "test-info"],
+            10,
+            expect="LIMEJ1 1.0",
+        )
+        if info is not None:
+            self.facts["pico_test_info"] = (info.stdout or "").strip()
+
+        safe = self.run(
+            "pico safe",
+            ["limejig", "safe"],
+            10,
+            expect="guarded_reset",
+        )
+        if safe is not None:
+            self.facts["pico_safe"] = compact_line(safe.stdout)
+
+        status = self.run(
+            "pico status",
+            ["limejig", "status"],
+            10,
+            expect="guarded_reset",
+        )
+        if status is not None:
+            self.facts["pico_status"] = compact_line(status.stdout)
+
+        return not self.failures
+
+    def usb_inventory(self) -> str:
+        completed = self.run("usb inventory", ["lsusb"], 10, required=False)
+        text = ""
+        if completed is not None:
+            text = (completed.stdout or "") + (completed.stderr or "")
+        lower_text = text.lower()
+        self.facts["pico_usb_visible"] = "1209:c0ca" in lower_text or "2e8a:0003" in lower_text
+        self.facts["ft601_usb_visible"] = "0403:601f" in lower_text
+        return text
+
+    def finish_empty_board_gate(self, check_name: str) -> int:
+        self.warnings.append(
+            "DUT FT601 USB ID 0403:601f is absent; board is blank/unconfigured or unpowered"
+        )
+        return self.finish(
+            "guarded",
+            "empty_board_first_stage_required",
+            f"{check_name} requires a configured FT601/LimeSDR path; restore first-stage gateware/QSPI before continuing",
+        )
+
+    def check_jtag(self) -> int:
+        self.require_tools(["limejig"])
+        if self.failures or not self.safe_preflight():
+            return self.finish("fail", "guard_preflight_failed", "safe RP2040 preflight failed")
+
+        self.warnings.append("generic JTAG detect not run under LIMEJ1 1.0 unified RP2040 firmware")
+        self.facts["jtag_command"] = "openFPGALoader --cable dirtyJtag --detect"
+        return self.finish(
+            "guarded",
+            "hardware_drive_blocked",
+            "unified RP2040 firmware disables generic host-driven JTAG commands",
+        )
+
+    def check_interlock(self) -> int:
+        self.require_tools(["limejig"])
+        if self.failures or not self.safe_preflight():
+            return self.finish("fail", "safe_interlock_failed", "safe RP2040 interlock failed")
+        return self.finish(
+            "pass",
+            "safe_interlock_verified",
+            "safe RP2040 interlock verified for batch DUT testing",
+        )
+
+    def check_ft601(self) -> int:
+        self.require_tools(["limejig", "lsusb", "limejig-ft601-recover"])
+        if self.failures or not self.safe_preflight():
+            return self.finish("fail", "guard_preflight_failed", "safe RP2040 preflight failed")
+        self.usb_inventory()
+        if not self.facts.get("ft601_usb_visible", False):
+            return self.finish_empty_board_gate("FT601 verification")
+
+        recovery_check = self.run(
+            "FT601 recovery dry-run",
+            [
+                "limejig-ft601-recover",
+                "--dut-id",
+                self.args.dut_id or "guard",
+                "--output-dir",
+                self.args.output_dir,
+            ],
+            45,
+            required=False,
+        )
+        combined = ""
+        if recovery_check is not None:
+            combined = (recovery_check.stdout or "") + (recovery_check.stderr or "")
+        self.facts.update(parse_key_values(combined))
+        if self.facts.get("status") == "pass":
+            return self.finish(
+                "pass",
+                "ft601_lime_profile_verified",
+                "FT601 Lime profile is already configured; recovery write is not required",
+            )
+        if self.facts.get("result") == "dry_run_ready":
+            return self.finish(
+                "guarded",
+                "ft601_recovery_write_required",
+                "FT601 is generic/fresh and needs the FT601 recovery gate before Lime runtime tests",
+            )
+        return self.finish("fail", "ft601_recovery_check_failed", "FT601 recovery readiness check failed")
+
+    def check_qspi(self) -> int:
+        self.require_tools(["limejig", "lsusb", "LimeUtil", "limeDevice", "limeFLASH", "limejig-ft601-recover"])
+        if self.failures or not self.safe_preflight():
+            return self.finish("fail", "guard_preflight_failed", "safe RP2040 preflight failed")
+        self.usb_inventory()
+        if not self.facts.get("ft601_usb_visible", False):
+            return self.finish_empty_board_gate("QSPI target verification")
+
+        recovery_check = self.run(
+            "FT601 profile prerequisite",
+            [
+                "limejig-ft601-recover",
+                "--dut-id",
+                self.args.dut_id or "guard",
+                "--output-dir",
+                self.args.output_dir,
+            ],
+            45,
+            required=False,
+        )
+        profile_text = ""
+        if recovery_check is not None:
+            profile_text = (recovery_check.stdout or "") + (recovery_check.stderr or "")
+        profile = parse_key_values(profile_text)
+        self.facts["ft601_profile_status"] = profile.get("status", "")
+        self.facts["ft601_profile_result"] = profile.get("result", "")
+        if profile.get("serial"):
+            self.facts["serial"] = profile["serial"]
+
+        legacy_find = self.run("legacy find", ["LimeUtil", "--find"], 20, required=False)
+        identity_text = ""
+        if legacy_find is not None:
+            identity_text += legacy_find.stdout or ""
+            identity_text += legacy_find.stderr or ""
+        if "LimeSDR" not in identity_text:
+            if profile.get("result") == "dry_run_ready":
+                return self.finish(
+                    "guarded",
+                    "qspi_requires_ft601_recovery",
+                    "QSPI restore requires the FT601 Lime profile; run FT601 recovery gate and power-cycle first",
+                )
+            if profile.get("status") == "pass":
+                return self.finish(
+                    "guarded",
+                    "qspi_requires_ft601_power_cycle",
+                    "FT601 profile is written but the host does not see LimeSDR identity; power-cycle the DUT before QSPI restore",
+                )
+            return self.finish(
+                "fail",
+                "qspi_ft601_prerequisite_failed",
+                "FT601 Lime profile prerequisite failed; QSPI restore is not safe to start",
+            )
+
+        ng_identity = self.run("ng identity", ["limeDevice", "--full"], 20, required=False)
+        target = self.run("qspi target list", ["limeFLASH", "--list"], 25, required=False)
+        combined = ""
+        for completed in (legacy_find, ng_identity, target):
+            if completed is not None:
+                combined += completed.stdout or ""
+                combined += completed.stderr or ""
+        self.facts.update(parse_dut_identity(combined))
+        self.facts["qspi_target"] = "FPGA/FLASH" if "FPGA/FLASH" in combined else ""
+        if target is None or target.returncode != 0 or "FPGA/FLASH" not in combined:
+            return self.finish("fail", "qspi_target_failed", "QSPI gateware target verification failed")
+        return self.finish(
+            "pass",
+            "qspi_flash_target_visible",
+            "FT601 Lime profile and FPGA/FLASH target are visible; QSPI restore can run",
+        )
+
+    def check_shipping(self) -> int:
+        self.require_tools(["limejig"])
+        if self.failures or not self.safe_preflight():
+            return self.finish("fail", "guard_preflight_failed", "safe RP2040 preflight failed")
+
+        records = latest_records(Path(self.args.output_dir).expanduser(), self.run_dir)
+        self.facts["batch_records"] = len(records)
+        if records:
+            self.facts["latest_record"] = str(records[0])
+        else:
+            self.warnings.append("no prior batch summary records found")
+        return self.finish(
+            "guarded",
+            "jig_shipping_not_current_closeout",
+            "batch DUT testing is the current closeout; jig shipping package generation remains guarded",
+        )
+
+    def check_records(self) -> int:
+        self.require_tools(["limejig"])
+        if self.failures or not self.safe_preflight():
+            return self.finish("fail", "safe_interlock_failed", "safe RP2040 interlock failed")
+
+        records = latest_records(Path(self.args.output_dir).expanduser(), self.run_dir)
+        self.facts["batch_records"] = len(records)
+        if records:
+            self.facts["latest_record"] = str(records[0])
+            return self.finish(
+                "pass",
+                "batch_records_ready",
+                "batch records are available for operator review",
+            )
+        return self.finish(
+            "fail",
+            "batch_records_missing",
+            "no batch summary records found",
+        )
+
+    def finish(self, status: str, guard_result: str, reason: str) -> int:
+        summary = {
+            "run_id": self.run_id,
+            "dut_id": self.args.dut_id or "",
+            "check": self.args.check,
+            "status": status,
+            "guard_result": guard_result,
+            "reason": reason,
+            "facts": self.facts,
+            "warnings": self.warnings,
+            "failures": self.failures,
+            "run_dir": str(self.run_dir),
+            "commands": self.commands,
+        }
+        write_summary_json(
+            self.summary_path,
+            summary,
+            tool_name="limejig-guarded-check",
+        )
+        self.log(f"run_id={self.run_id}")
+        self.log(f"check={self.args.check}")
+        self.log(f"status={status}")
+        self.log(f"guard_result={guard_result}")
+        self.log(f"reason={reason}")
+        for key in ("serial", "firmware", "hardware", "gateware", "target", "batch_records", "latest_record"):
+            value = self.facts.get(key)
+            if value not in (None, ""):
+                self.log(f"{key}={value}")
+        self.log(f"summary={self.summary_path}")
+        return 1 if status == "fail" else 0
+
+
+def compact_line(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def sanitize_label(text: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", text.strip())
+    return cleaned.strip("-")[:64] or "dut"
+
+
+def parse_dut_identity(text: str) -> dict[str, str]:
+    fields = {
+        "serial": [
+            r"serial[=:\s]+([A-Za-z0-9]+)",
+            r"Serial number[=:\s]+([A-Za-z0-9]+)",
+        ],
+        "firmware": [
+            r"Firmware version\s*:\s*(\S+)",
+            r"firmware\s+(\S+)",
+        ],
+        "hardware": [
+            r"Hardware version\s*:\s*(\S+)",
+            r"hardware\s+(\S+)",
+        ],
+        "target": [
+            r"Gateware target(?: board)?\s*:\s*([A-Za-z0-9_.-]+)",
+            r"Target platform\s*:\s*([^\n\r]+)",
+        ],
+    }
+    parsed: dict[str, str] = {}
+    for key, patterns in fields.items():
+        for pattern in patterns:
+            match = re.search(pattern, text, flags=re.IGNORECASE)
+            if not match:
+                continue
+            if key == "gateware" and match.lastindex and match.lastindex >= 2 and match.group(2):
+                parsed[key] = f"{match.group(1)}.{match.group(2)}"
+            else:
+                parsed[key] = match.group(1).strip()
+            break
+    version = first_regex(text, r"Gateware version\s*:\s*(\S+)")
+    revision = first_regex(text, r"Gateware revision\s*:\s*(\S+)")
+    if version and revision:
+        parsed["gateware"] = f"{version}.{revision}"
+    elif version:
+        parsed["gateware"] = version
+    else:
+        gateware = first_regex(text, r"gateware\s+(\S+)")
+        if gateware:
+            parsed["gateware"] = gateware
+    return parsed
+
+
+def parse_key_values(text: str) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for line in text.splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+            continue
+        parsed[key] = value.strip()
+    return parsed
+
+
+def first_regex(text: str, pattern: str) -> str:
+    match = re.search(pattern, text, flags=re.IGNORECASE)
+    return match.group(1).strip() if match else ""
+
+
+def latest_records(root: Path, current_run_dir: Path) -> list[Path]:
+    if not root.exists():
+        return []
+    records: list[Path] = []
+    for path in root.rglob("summary.json"):
+        try:
+            path.relative_to(current_run_dir)
+            continue
+        except ValueError:
+            pass
+        if "-guard-" in str(path.parent.name):
+            continue
+        records.append(path)
+    records.sort(key=lambda item: item.stat().st_mtime, reverse=True)
+    return records[:8]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Run guarded non-destructive LimeJig operator checks."
+    )
+    parser.add_argument("check", choices=("interlock", "jtag", "ft601", "qspi", "records", "shipping"))
+    parser.add_argument("--dut-id", help="operator label or serial for this DUT")
+    parser.add_argument(
+        "--output-dir",
+        default=os.environ.get("LIMEJIG_BATCH_LOG_DIR", "~/limejig-batch-logs"),
+        help="directory for guarded check logs, default: %(default)s",
+    )
+    args = parser.parse_args()
+
+    runner = GuardRun(args)
+    if args.check == "interlock":
+        return runner.check_interlock()
+    if args.check == "jtag":
+        return runner.check_jtag()
+    if args.check == "ft601":
+        return runner.check_ft601()
+    if args.check == "qspi":
+        return runner.check_qspi()
+    if args.check == "records":
+        return runner.check_records()
+    return runner.check_shipping()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,156 @@
+(footprint "R_0201"
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(layer "F.Cu")
+	(descr "resistor chip footprint, dimensions from inspected A7-FX3 passive library")
+	(tags "resistor passive chip")
+	(property "Reference" "REF**"
+		(at 0 0.9 0)
+		(layer "F.SilkS")
+		(uuid "553dec48-1193-4148-8b50-34063da06321")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(property "Value" "R_0201"
+		(at 0 0.9 0)
+		(layer "F.Fab")
+		(uuid "b9e1dd3e-f0cb-4791-af41-37e824732434")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(property "Datasheet" ""
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "25fc2f43-a5e5-4174-a283-176d9a9fce6f")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(property "Description" ""
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "09a1b0b2-3d7b-44c5-9c88-e8b595315d75")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(attr smd)
+	(duplicate_pad_numbers_are_jumpers no)
+	(fp_rect
+		(start -0.1 -0.15)
+		(end 0.1 0.15)
+		(stroke
+			(width 0)
+			(type solid)
+		)
+		(fill yes)
+		(layer "F.Mask")
+		(uuid "546a6ad3-c20b-46f5-ae7c-b6c500b4781e")
+	)
+	(fp_rect
+		(start -0.5 -0.25)
+		(end 0.5 0.25)
+		(stroke
+			(width 0.01)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.CrtYd")
+		(uuid "8b618735-98ed-401b-a8cc-93fa97d32b7f")
+	)
+	(fp_rect
+		(start -0.3 -0.15)
+		(end 0.3 0.15)
+		(stroke
+			(width 0.01)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.Fab")
+		(uuid "aa187755-3d55-4248-b2c8-b7a7b5504754")
+	)
+	(fp_text user "${REFERENCE}"
+		(at 0 0.9 0)
+		(layer "F.Fab")
+		(uuid "0e1a47cd-1527-4535-bdf1-739b7ca8bbbc")
+		(effects
+			(font
+				(size 0.7 0.7)
+				(thickness 0.1)
+			)
+		)
+	)
+	(pad "1" smd roundrect
+		(at -0.25 0)
+		(size 0.25 0.32)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(roundrect_rratio 0.4)
+		(uuid "2a438b47-7284-4fc5-b322-c5a8357a2c43")
+	)
+	(pad "2" smd roundrect
+		(at 0.25 0 180)
+		(size 0.25 0.32)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(roundrect_rratio 0.4)
+		(uuid "0a871f21-9264-4ab5-80ae-91bd7ea2fe84")
+	)
+	(zone
+		(layer "F.Cu")
+		(uuid "bcb4d0c8-cbbf-4f16-bbdb-e4b68f775f55")
+		(hatch edge 0.5)
+		(connect_pads
+			(clearance 0)
+		)
+		(min_thickness 0.25)
+		(keepout
+			(tracks allowed)
+			(vias allowed)
+			(pads allowed)
+			(copperpour not_allowed)
+			(footprints allowed)
+		)
+		(placement
+			(enabled no)
+			(sheetname "")
+		)
+		(fill
+			(thermal_gap 0.5)
+			(thermal_bridge_width 0.5)
+			(island_removal_mode 0)
+		)
+		(polygon
+			(pts
+				(xy -0.1 -0.15) (xy 0.1 -0.15) (xy 0.1 0.15) (xy -0.1 0.15)
+			)
+		)
+	)
+	(embedded_fonts no)
+	(model "${KIPRJMOD}/footprints/step/R_0201.step"
+		(offset
+			(xyz 0 0 0)
+		)
+		(scale
+			(xyz 1 1 1)
+		)
+		(rotate
+			(xyz 0 0 0)
+		)
+	)
+)

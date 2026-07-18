@@ -1,0 +1,33 @@
+[Unit]
+Description=LimeSDR Mini V2 Test kiosk GUI
+After=systemd-user-sessions.service network-online.target
+Wants=network-online.target
+Conflicts=getty@tty1.service
+After=getty@tty1.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=limejig
+Group=limejig
+PAMName=login
+WorkingDirectory=/var/lib/limejig
+EnvironmentFile=-/etc/default/limejig-kiosk
+ExecStartPre=/usr/bin/limejig power-off-dut
+ExecStartPre=/usr/bin/limejig safe
+ExecStart=/usr/bin/limejig-kiosk-run
+ExecStop=/usr/bin/limejig power-off-dut
+ExecStopPost=/usr/bin/limejig power-off-dut
+ExecStopPost=/usr/bin/limejig safe
+KillMode=control-group
+TimeoutStopSec=10s
+Restart=always
+RestartSec=2
+StandardInput=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+
+[Install]
+WantedBy=multi-user.target

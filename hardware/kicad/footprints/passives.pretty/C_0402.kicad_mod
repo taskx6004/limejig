@@ -1,0 +1,115 @@
+(footprint "C_0402"
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(layer "F.Cu")
+	(descr "capacitor chip footprint, dimensions from inspected A7-FX3 passive library")
+	(tags "capacitor passive chip")
+	(property "Reference" "REF**"
+		(at 0 1.15 0)
+		(layer "F.SilkS")
+		(uuid "9a220953-9b29-4c64-b2b9-7fab9ad4bf18")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(property "Value" "C_0402"
+		(at 0 1.15 0)
+		(layer "F.Fab")
+		(uuid "2acd3058-67c9-4ae6-a033-bfeddfabf75f")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(property "Datasheet" ""
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "2ae7db44-0583-4074-b51c-d4e792a2d7d8")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(property "Description" ""
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "ed15e880-e961-45bd-9a7b-ad6ab13a5b54")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(attr smd)
+	(duplicate_pad_numbers_are_jumpers no)
+	(fp_rect
+		(start -0.75 -0.5)
+		(end 0.75 0.5)
+		(stroke
+			(width 0.01)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.CrtYd")
+		(uuid "056b3d0b-cf53-4911-aa6d-321d1b80aa9f")
+	)
+	(fp_rect
+		(start -0.5 -0.25)
+		(end 0.5 0.25)
+		(stroke
+			(width 0.01)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.Fab")
+		(uuid "1aff2d43-3efb-4a0d-b557-7cac00b19c60")
+	)
+	(fp_text user "${REFERENCE}"
+		(at 0 1.15 0)
+		(layer "F.Fab")
+		(uuid "7973347e-596c-4cd1-b8d2-9ceb800faedb")
+		(effects
+			(font
+				(size 0.7 0.7)
+				(thickness 0.1)
+			)
+		)
+	)
+	(pad "1" smd rect
+		(at -0.4 0)
+		(size 0.35 0.6)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(thermal_bridge_angle 45)
+		(uuid "4e17cc51-580b-4b94-bb88-3103fd7e2b08")
+	)
+	(pad "2" smd rect
+		(at 0.4 0)
+		(size 0.35 0.6)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(thermal_bridge_angle 45)
+		(uuid "6e4d5f36-a100-4a6b-8430-f67cf3b8c098")
+	)
+	(embedded_fonts no)
+	(model "${KIPRJMOD}/footprints/step/C_0402.step"
+		(offset
+			(xyz 0 0 0)
+		)
+		(scale
+			(xyz 1 1 1)
+		)
+		(rotate
+			(xyz 0 0 0)
+		)
+	)
+)

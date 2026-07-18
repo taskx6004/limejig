@@ -1,0 +1,13 @@
+manual_source,staging_target,policy
+symbols/manual_power.kicad_sym,kicad/symbols/lime_jig_power_ports.kicad_sym,Back-port only accepted rail names and power-symbol style changes
+symbols/manual_passives.kicad_sym,kicad/symbols/lime_jig_passives.kicad_sym,Back-port reviewed passive symbol additions or style changes
+symbols/manual_connectors.kicad_sym,kicad/symbols/lime_jig_jtag.kicad_sym,Back-port reviewed fixture connector and pogo symbol additions or style changes
+footprints/cm5.pretty,kicad/footprints/cm5.pretty,Back-port reviewed CM5 footprints and STEP model references
+footprints/connectors.pretty,kicad/footprints/connectors.pretty,Back-port reviewed HDMI USB-C and fixture connector footprints
+footprints/generated.pretty,kicad/footprints/generated.pretty,Back-port accepted generated or pasted footprints that do not fit a specific library yet
+footprints/mechanical.pretty,kicad/footprints/generated.pretty,Back-port mechanical footprints only after naming and layer policy are reviewed
+limejig.kicad_sch,hardware/kicad/limejig.kicad_sch,Standalone V0 source; future generator/staging back-edit policy is deferred
+limejig.kicad_sch,hardware/kicad/assets/selected-parts.csv,At signoff update part choices values and package notes accepted in manual capture
+limejig.kicad_sch,hardware/kicad/assets/symbol-gates.csv,At signoff update symbol gate records for accepted manual symbol/pin semantics
+limejig.kicad_sch,hardware/kicad/assets/footprint-gates.csv,At signoff update footprint gate records for accepted manual footprint choices
+limejig.kicad_sch,hardware/kicad/assets/fixture-probe-sets.csv,At signoff update probe-set net names contact roles and pogo variants accepted in manual capture
