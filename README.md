@@ -48,6 +48,26 @@ fixtures. They are not production results.
 | `docs/rendered/` | Public schematic PDF and top-side PCB 3D preview |
 | `tools/check-public.sh` | Public-tree syntax, privacy, and optional GUI checks |
 
+## CM5 account and installation boundary
+
+This repository does not define a default login or password. Never assume that
+a credential used on a development fixture is suitable for another jig. Create
+each appliance credential during OS provisioning, prefer SSH keys, and use a
+unique password if password login remains enabled.
+
+The supplied kiosk service runs as the dedicated `limejig` OS account and uses
+`/var/lib/limejig` as its working directory. A manual deployment must create
+that account and directory, grant the hardware permissions required by the
+fixture, install the runtime files, and only then enable the service. Merely
+cloning this repository does not perform those system changes.
+
+There is no LimeJig apt repository or public CM5 appliance bootstrap in this
+snapshot. The apt command in the GitHub Actions workflow installs only the
+generic dependency needed by the public source check; it is not a jig install
+procedure. A CM5 that already has the controlled appliance packages and their
+dependencies can use this source for review and development. A fresh CM5 needs
+an independently maintained OS/package provisioning procedure.
+
 ## Important limitations
 
 - Vendor datasheets, spreadsheets, STEP/WRL models, fabrication exports, board
